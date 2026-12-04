@@ -6,7 +6,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "check": "tsc --noEmit -p . && tsc -p src/exercises && bun scripts/check-snippets.ts m1 m2 m3 m4 m5 m6 deep testing declarations concurrency networking os && bun scripts/check-exercises.ts && bun test",
+    "check": "astro sync && tsc --noEmit -p . && tsc -p src/exercises && bun scripts/check-snippets.ts m1 m2 m3 m4 m5 m6 deep testing declarations concurrency networking os && bun scripts/check-exercises.ts && bun test",
     "deploy": "astro build && wrangler deploy"
   },
   "devDependencies": {
