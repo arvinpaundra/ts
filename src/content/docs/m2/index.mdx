@@ -1,0 +1,25 @@
+---
+title: "M2 · Modeling the domain"
+description: "Relay's events and job lifecycle, modeled so illegal states cannot be written down."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay receives webhooks from many sources. You model the events and the job lifecycle
+(`queued → running → failed | succeeded`, with retries) so illegal states can't be written down,
+parse every source into one event type at the edge, and make failures part of each function's type.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Illegal states: one type per state instead of a bag of optional fields](/m2/states/) |
+| 2 | [Discriminated unions: tags, narrowing in `switch`, exhaustiveness](/m2/discriminated-unions/) |
+| 3 | [State machines: transitions that can't be called on the wrong state](/m2/state-machine/) |
+| 4 | [Classes: `#private`, getters, `static`, `abstract`, `override`](/m2/classes/) |
+| 5 | [Parsing at the boundary: many webhook shapes into one union](/m2/parsing/) |
+| 6 | [Errors as values: tagged error classes and a result union](/m2/errors/) |
+| 7 | [Capstone: Relay's webhook endpoint](/m2/capstone/) |

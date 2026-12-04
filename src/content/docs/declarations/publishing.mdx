@@ -1,0 +1,182 @@
+---
+title: "Publishing typed packages"
+description: "Ship Relay's client SDK: declaration emit, isolatedDeclarations, the exports map with types conditions, and a build that keeps one copy of each class."
+sidebar:
+  label: "4 · Publishing typed packages"
+  order: 4
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import pkg from "../../../exercises/d-04-publishing/package.starter.json?raw"
+import buildConfig from "../../../exercises/d-04-publishing/tsconfig.build.json?raw"
+import errors from "../../../exercises/d-04-publishing/errors.ts?raw"
+import main from "../../../exercises/d-04-publishing/main.starter.ts?raw"
+import tests from "../../../exercises/d-04-publishing/main.test.ts?raw"
+
+Relay customers want a client: `createClient({ baseUrl, token, fetch }).enqueue("email.send", payload)` instead of
+hand-written `fetch` calls. You publish it as `@relay/client`. A consumer installs it, imports it, and expects
+the editor to know that `enqueue` takes a kind and a payload and returns a `Job`.
+
+A package has two audiences. The runtime wants JavaScript. The compiler wants declarations. The package has to
+carry both, and its `package.json` has to say which file is for whom. A mistake here doesn't show in your own
+tests, which import the source. It shows in a customer's project as `any`, or as `Cannot find module`.
+
+## Two outputs from one source
+
+Bun makes the JavaScript, and `tsc` makes the declarations. Bun strips types and never writes `.d.ts` files:
+
+```sh
+bun build main.ts errors.ts --outdir dist --target node --splitting
+tsc -p tsconfig.build.json
+```
+
+The second command uses a config dedicated to the build, so it does not depend on the app's settings:
+
+<Code code={buildConfig} lang="json" title="tsconfig.build.json" />
+
+`declaration` writes `.d.ts` files. `emitDeclarationOnly` stops `tsc` from writing JavaScript, since Bun did
+that. `declarationMap` writes a `.d.ts.map` next to each file. Both flags and `--isolatedDeclarations` work in the
+`tsc` used by this course (TypeScript 7). The output for Relay's `main.ts` is the public surface and nothing else, with
+no function bodies:
+
+```typescript title="dist/types/main.d.ts"
+export { RelayError } from "./errors.ts";
+export interface Job {
+    readonly id: string;
+    readonly kind: string;
+}
+export declare function createClient(options: RelayClientOptions): RelayClient;
+export declare const defaultTimeoutMs: number;
+export declare const retryDelays: readonly number[];
+//# sourceMappingURL=main.d.ts.map
+```
+
+The map file records which `.ts` lines each declaration came from. In an editor, "go to definition" on `createClient`
+then opens `main.ts` and not the `.d.ts`. The map's `sources` is a relative path (`../../main.ts` here), so it only
+helps where that source exists: a monorepo, or a package that ships its source.
+
+<Aside type="note" title="The .ts specifier in the output">
+The emitted `.d.ts` keeps `from "./errors.ts"` exactly as written, and a consumer's `tsc` accepts it. The
+JavaScript is Bun's, where the bundler resolves the import, so no `.js` rewrite is needed.
+</Aside>
+
+## `isolatedDeclarations`
+
+[M5's performance lesson](/m5/performance/) introduced the flag as a speed tool. For a package it is also a safety
+net. Without it, `tsc` infers a type from a function body to write the `.d.ts`, so a body change can alter your
+public API without anyone meaning to. With it, every exported function, constant and class member must carry its
+own type, and the compiler rejects the ones that do not:
+
+```ts
+export const defaultTimeoutMs = 30 * 1000
+export const retryDelays = [100, 200, 400]
+```
+
+```text
+main.ts(41,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.
+main.ts(42,28): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.
+```
+
+The fix is the annotation, and it is also the contract: `defaultTimeoutMs: number`, `retryDelays: readonly number[]`.
+The bug this prevents: `retryDelays` inferred as `number[]` would let a consumer `push` onto the SDK's shared array.
+
+## The `exports` map
+
+`exports` is the package's public door. It lists the entry points, and nothing outside it can be imported (a
+deep import such as `@relay/client/dist/errors.js` is `Cannot find module`). Each entry can be a bare path or an object of
+**conditions** chosen by the tool that is importing:
+
+```json
+{
+  "name": "@relay/client",
+  "type": "module",
+  "files": ["dist"],
+  "exports": {
+    ".": {
+      "types": "./dist/types/main.d.ts",
+      "default": "./dist/main.js"
+    },
+    "./errors": {
+      "types": "./dist/types/errors.d.ts",
+      "default": "./dist/errors.js"
+    }
+  }
+}
+```
+
+`tsc` asks for the `types` condition. Bun and Node take `default`. So each entry is a pair, and a bare string such as
+`"./errors": "./dist/errors.js"` gives the runtime a file. The declarations are in `dist/types`, not next to the
+JavaScript, so TypeScript finds none:
+
+```text
+use.ts(1,28): error TS7016: Could not find a declaration file for module '@relay/client/errors'.
+```
+
+### Order matters
+
+Conditions are tried **in the order written**, and the first one that resolves to a file wins. Put `types` first.
+When `default` comes first, `tsc` follows it to `./dist/main.js` and looks for a declaration file *next to it*. If one
+is there, even a stale one from an older build, that file is used and the `types` entry you wrote is never read.
+With a stale `dist/main.d.ts` next to `main.js`, the consumer was typed by the old file, and the error it reported
+was about the old signature. When nothing is next to the JavaScript, `tsc` moves on to the next condition, so the
+mistake can stay hidden until a build layout changes.
+
+### The other fields
+
+- **`types` and `main`** at the top level are the fallback for tools that ignore `exports`. Set them to the same files as
+  the `"."` entry. They cost two lines.
+- **`typesVersions`** is the legacy way to map subpaths such as `@relay/client/errors` for old resolvers:
+  `"typesVersions": { "*": { "errors": ["./dist/types/errors.d.ts"] } }`. TypeScript ignores it whenever it reads `exports`, so it only
+  matters for packages without `exports` or for old resolvers such as `node10`, which TypeScript 7 has removed
+  (`error TS5108: Option 'moduleResolution=node10' has been removed`). Add it only if you must support consumers
+  on old TypeScript.
+- **`files`** lists what is published. `["dist"]` keeps source, tests and config out of the package. Without `files`,
+  everything not git-ignored goes in.
+
+## One copy of each class
+
+`main.ts` re-exports `RelayError` from `errors.ts`, and both are entry points. Build them as two bundles and each
+bundle gets its own copy of the class:
+
+```sh
+bun build main.ts errors.ts --outdir out --target node              # class RelayError appears in main.js and errors.js
+bun build main.ts errors.ts --outdir out --target node --splitting  # one copy, in a shared chunk
+```
+
+With two copies, `error instanceof RelayError` is false when the error was thrown through the other entry point.
+A consumer's `catch` block would silently miss every SDK error. `--splitting` moves the shared code to a chunk both
+entries import. The exercise's test imports `RelayError` from both entries and checks they are the same class.
+
+## Exercise
+
+Copy these files into a new folder in the Relay project, such as `packages/client/`, with `package.starter.json`
+renamed to `package.json` and `main.starter.ts` to `main.ts`. `errors.ts` and `tsconfig.build.json` don't change. Then run
+`bun test`.
+
+The package is broken in several ways, and you fix it in two files. `package.json` has a wrong `main`, a `types`
+condition in the wrong place, a bare-string entry, no `files`, and a build script that never runs `tsc`. `main.ts` has
+exports that `isolatedDeclarations` rejects. The test copies the package to a temp folder, runs your `build` script
+there, installs the result into a small consumer project, and type-checks and runs that consumer. Run
+`bun run build` yourself to see the errors in your own terminal. Your project needs `typescript` installed.
+
+<Code code={pkg} lang="json" title="package.json" />
+<Code code={main} lang="ts" title="main.ts" />
+<Code code={errors} lang="ts" title="errors.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Bun builds the JavaScript, `tsc --declaration --emitDeclarationOnly` builds the declarations, and `declarationMap` lets the editor jump to source.
+- `isolatedDeclarations` makes every exported type explicit, so the public API changes only when you change it.
+- `exports` is the public door. Each entry is `{ "types": ..., "default": ... }`, with `types` first.
+- Keep `types` and `main` as a fallback, `typesVersions` only for old consumers, and `files: ["dist"]`.
+- With several entry points, build with `--splitting`, or `instanceof` breaks across them.
+
+## Further reading
+
+- [TypeScript handbook: Modules reference, package.json exports](https://www.typescriptlang.org/docs/handbook/modules/reference.html#packagejson-exports): subpaths and conditions such as types.
+- [TypeScript handbook: Modules reference, typesVersions](https://www.typescriptlang.org/docs/handbook/modules/reference.html#packagejson-typesversions): the legacy mapping.
+- [TypeScript 5.5 release notes: isolated declarations](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html#isolated-declarations): why exports need explicit types.
+- [TypeScript handbook: Publishing declaration files](https://www.typescriptlang.org/docs/handbook/declaration-files/publishing.html): bundling types and the types field.
+
+<ModuleProgress module="declarations" title="D · Declarations & packaging" current="declarations/publishing" />

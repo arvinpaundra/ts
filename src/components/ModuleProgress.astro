@@ -1,0 +1,11 @@
+---
+// Lessons of the current page's module, in sidebar order, with done marks stored in the browser.
+import { getCollection } from "astro:content"
+import Island from "./Island.astro"
+interface Props { module: string; title: string; current?: string }
+const { module, title, current } = Astro.props
+const lessons = (await getCollection("docs", (e) => e.id.startsWith(`${module}/`) && e.id !== `${module}`))
+  .sort((a, b) => (a.data.sidebar.order ?? 99) - (b.data.sidebar.order ?? 99))
+  .map((e) => ({ id: e.id, title: e.data.title, href: `/${e.id}/` }))
+---
+<Island name="module-progress" props={{ module: title, lessons, current: current ?? null }} />

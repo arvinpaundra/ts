@@ -1,0 +1,189 @@
+---
+title: "Reading real .d.ts files"
+description: "A method for learning a library from its declarations: exports, re-exports, overloads, constraints and JSDoc. Worked on fast-check and Bun.serve."
+sidebar:
+  label: "5 · Reading real .d.ts files"
+  order: 5
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import main from "../../../exercises/d-05-reading-dts/main.starter.ts?raw"
+import tests from "../../../exercises/d-05-reading-dts/main.test.ts?raw"
+
+Relay's router needs property tests, and the rules it matches form a tree: `and`, `or` and `not` hold other rules.
+You need random trees that stay small, and you have never used `fc.letrec`. The docs are one search away, but the
+declaration file in `node_modules` is always right for the version you installed, it is already on your disk,
+and the editor shows it on hover. Reading it is a skill, and this lesson gives it a method.
+
+## The method
+
+1. **Find the entry.** Open the package's `package.json` and follow `exports` (then `types`) to the file the compiler reads.
+2. **Follow the re-exports.** The entry is often a list of `export { ... } from` lines, or one big file with the exports at the bottom.
+3. **Read overloads top to bottom.** Each signature is a way to call the function, and the first that fits wins.
+4. **Read the generics and constraints.** `<Ts extends [unknown, ...unknown[]]>` says what the caller may pass, and what is inferred.
+5. **Read the JSDoc.** `@default`, `@example`, `@remarks Since` and `@deprecated` often say more than the types.
+6. **Check by compiling.** Write a call, then write one that should fail. The compiler confirms what you read.
+
+## Step 1 and 2: from `exports` to the file
+
+fast-check's `package.json` has this, abridged:
+
+```json
+{
+  "exports": {
+    ".": {
+      "import": {
+        "types@<5.7": "./lib/types57/fast-check.d.ts",
+        "types": "./lib/fast-check.d.ts",
+        "default": "./lib/fast-check.js"
+      }
+    }
+  }
+}
+```
+
+`import` is for ESM, and `types` is the declaration. Lesson 4 said conditions are tried in order. Here is an
+order that matters: `types@<5.7` is a version condition, so TypeScript before 5.7 reads a different, older
+declaration file, and newer ones skip it. The file to open is `lib/fast-check.d.ts`.
+
+That one file holds the entire public API, about five thousand lines. Search it for the name you want, like
+`function letrec`. Not every function is written `export declare`. Some are plain `declare function` and are exported by a
+list at the very bottom, in the form `export { ..., oneof, property, record, ... }`, and in the same list
+`fc as default`, which is why `import fc from "fast-check"` works. For `@types/bun` the chain is the same but longer:
+`@types/bun/index.d.ts` is one line, `/// <reference types="bun-types" />`, and `bun-types/index.d.ts` references
+about twenty files. `Bun.serve` is in `serve.d.ts`.
+
+## Step 3 and 4: signatures and generics
+
+`fc.property` has one signature, with a generic and a variadic tuple (M4 lesson 7):
+
+```typescript
+declare function property<Ts extends [unknown, ...unknown[]]>(
+  ...args: [...arbitraries: { [K in keyof Ts]: Arbitrary<Ts[K]> }, predicate: (...args: Ts) => boolean | void]
+): IPropertyWithHooks<Ts>
+```
+
+Read it as a puzzle. `Ts` is the tuple of values the predicate receives. The arguments are one arbitrary per
+element of `Ts`, then the predicate. The compiler infers `Ts` from the arbitraries, so the predicate's parameters are typed
+for free, and there are no overloads for "one arbitrary", "two arbitraries" and so on. `boolean | void` means
+the predicate can return `false` or throw to fail, or return nothing and let `expect` calls do the work.
+
+```ts
+import fc from "fast-check"
+
+const jobArb = fc.record({ id: fc.string({ minLength: 1 }), attempts: fc.nat(5) })
+
+// Ts = [{ id: string; attempts: number }, boolean]
+export const prop = fc.property(jobArb, fc.boolean(), (job, urgent) => job.attempts >= 0 || urgent)
+fc.assert(prop)
+```
+
+`fc.record` has a generic and a second parameter:
+
+```typescript
+declare function record<T, K extends keyof T = keyof T>(
+  model: { [K in keyof T]: Arbitrary<T[K]> },
+  constraints?: RecordConstraints<K>
+): Arbitrary<RecordValue<T, K>>
+```
+
+`T` is inferred from the model. `K` is the set of keys that are always present, and it defaults to all of them. The return type
+`RecordValue<T, K>` is, a few lines up in the file, `Prettify<Partial<T> & Pick<T, K & keyof T>>`: the keys in `K`
+are required and the others optional. So `requiredKeys` changes the type, not just the data. Check what you read:
+
+```ts
+import fc from "fast-check"
+
+type ValueOf<A> = A extends fc.Arbitrary<infer T> ? T : never
+
+const arb = fc.record({ id: fc.string(), note: fc.string() }, { requiredKeys: ["id"] })
+
+export const ok: ValueOf<typeof arb> = { id: "job_1" }
+// @ts-expect-error: id is required by requiredKeys
+export const missing: ValueOf<typeof arb> = { note: "x" }
+```
+
+## Step 5: JSDoc is part of the type
+
+The declarations carry documentation, and some of it is the only place a rule is written. Three kinds to look for:
+
+- **`@default`** gives the value you get if you pass nothing. In `bun-types`, `maxRequestBodySize` has
+  `@default 1024 * 1024 * 128`, 128 MB. For Relay's webhook endpoint that is far too large, and you would not know
+  it from the type `number | undefined`.
+- **`@example`** shows a call that compiles against these very types. Copy it first.
+- **`@deprecated`** marks a name that still works. In fast-check, the `timeout` option of `fc.assert` says
+  `@deprecated Prefer the timeout plugin: fc.assert(property, { plugins: [fc.timeout(timeMs)] })`.
+
+`tsc` accepts a deprecated name without a message. Only the editor shows it, struck through, so you have to read
+the doc or look at the hover. A grep of `@deprecated` in the declaration file tells you which names to avoid before you write them.
+
+## A worked example: `Bun.serve`
+
+Search `serve.d.ts` for `function serve`. The end of the file has the signature:
+
+```typescript
+function serve<WebSocketData = undefined, R extends string = never>(
+  options: Serve.Options<WebSocketData, R>
+): Server<WebSocketData>
+```
+
+`R` is the union of route paths. Follow `Serve.Options` and you get `XOR<HostnamePortServeOptions, UnixServeOptions> &
+XOR<FetchOrRoutes, FetchOrRoutesWithWebSocket>`. `XOR<A, B>` is defined in `bun.d.ts` as `Without<A, B> | Without<B, A>`: you may
+use the keys of one side or the other, never both. Two things to try, since you can compile them:
+
+```ts
+const server = Bun.serve({
+  port: 0,
+  maxRequestBodySize: 1024 * 1024,
+  idleTimeout: 30,
+  routes: {
+    // the params are typed from the path string
+    "/jobs/:id": (req) => Response.json({ id: req.params.id })
+  }
+})
+server.stop()
+
+// @ts-expect-error: `unix` and `port` are the two sides of an XOR
+Bun.serve({
+  unix: "/tmp/relay.sock",
+  port: 8080,
+  fetch: () => new Response("ok")
+}).stop()
+```
+
+The first is the typical call. `req.params.id` is a `string` because `BunRequest<"/jobs/:id">` computes the
+params from the path, which is the same type-level trick as the route-params lesson of M4. The second is rejected because
+a server listens on a socket or on a port, and the type says so. All of that came from reading, with no docs site.
+
+<Aside type="tip" title="Hover, then go to definition">
+In the editor, hover first: you see the signature and its JSDoc. If the signature uses a name you don't know, `Ctrl`/`Cmd`-click it
+to land in the declaration file. The method above is what you do when hover is not enough.
+</Aside>
+
+## Exercise
+
+Copy these files into the Relay project in one folder, such as `src/declarations/reading/`, and rename
+`main.starter.ts` to `main.ts`. Install fast-check with `bun add -d fast-check` if the project does not have it yet. Write `ruleArb`
+using only the declarations: open `node_modules/fast-check/lib/fast-check.d.ts` and read `letrec`, `oneof`,
+`OneOfConstraints` and `WeightedArbitrary`. Then run `bun test` in the folder.
+
+The comment at the top of the starter lists the rules. The last one has a hint: one of the `oneof` constraints is
+documented as the way to shrink trees, and its doc comment says something about the first arbitrary you pass.
+
+<Code code={main} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Start at `exports` and `types` in `package.json`, open that one file, and search for the name. Look at the end of a bundled `.d.ts` for its export list.
+- Overloads are tried top to bottom. A generic with a variadic tuple (`fc.property`) replaces a pile of overloads.
+- Constraints tell you what you may pass, and the return type tells you what changes when you do (`requiredKeys`).
+- JSDoc carries defaults, examples and deprecations that the types don't show. `tsc` won't warn about `@deprecated`.
+- Check your reading by compiling a call that must work and one that must fail.
+
+## Further reading
+
+- [TypeScript handbook: Declaration Files, by example](https://www.typescriptlang.org/docs/handbook/declaration-files/by-example.html): the declaration forms you meet while reading.
+- [fast-check: Arbitraries](https://fast-check.dev/docs/core-blocks/arbitraries/): the API the worked example reads.
+
+<ModuleProgress module="declarations" title="D · Declarations & packaging" current="declarations/reading-dts" />

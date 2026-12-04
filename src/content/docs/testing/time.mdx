@@ -1,0 +1,246 @@
+---
+title: "Testing time and retries"
+description: "Test Relay's rate limiter and retry loop without waiting: injected clocks first, bun's fake timers when you must."
+sidebar:
+  label: "5 · Testing time and retries"
+  order: 5
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/t-05-time/main.starter.ts?raw"
+import clock from "../../../exercises/t-05-time/clock.ts?raw"
+import limiter from "../../../exercises/t-05-time/limiter.ts?raw"
+import retry from "../../../exercises/t-05-time/retry.ts?raw"
+import tests from "../../../exercises/t-05-time/main.test.ts?raw"
+
+Relay retries a failed delivery after 100 ms, 200 ms, 400 ms, and stops after five attempts. The
+test for that took six seconds, because it called the real `setTimeout`, and it still passed when the
+delays were wrong, since it only checked that the job eventually succeeded. Slow tests get
+skipped, and a retry loop nobody tests is where outages start.
+
+Time is an input. If the code reads it from a global, a test must wait for it or patch it. If the
+code is *given* time, a test hands it a number.
+
+## `setSystemTime`
+
+For code that calls `Date.now()` or `new Date()` directly, `bun:test` can set the system clock:
+
+```ts
+import { afterEach, expect, setSystemTime, test } from "bun:test"
+
+function isExpired(issuedAt: number, ttlMs: number): boolean {
+  return Date.now() - issuedAt > ttlMs
+}
+
+afterEach(() => {
+  setSystemTime() // no argument: back to the real clock
+})
+
+test("a signature older than five minutes is expired", () => {
+  setSystemTime(new Date("2026-06-01T12:00:00Z"))
+  const issued = Date.now() - 6 * 60_000
+  expect(isExpired(issued, 5 * 60_000)).toBe(true)
+})
+```
+
+In Bun 1.3.10 the clock is *frozen* at the date you give: `Date.now()` returns the same value
+until you change it. That is handy for a stable timestamp, but it does not make `setTimeout` fire.
+Always reset it in `afterEach`, or the next test runs in 2026.
+
+## Fake timers
+
+Bun supports Jest's fake timers through `jest` from `bun:test`. In Bun 1.3.10 these calls work, and
+they are the ones this lesson uses: `jest.useFakeTimers()`, `jest.advanceTimersByTime(ms)`,
+`jest.runAllTimers()`, `jest.runOnlyPendingTimers()`, `jest.getTimerCount()`,
+`jest.clearAllTimers()` and `jest.useRealTimers()`. `jest.useFakeTimers({ now })` also sets `Date`.
+Bun 1.3.10 has no `advanceTimersByTimeAsync`. Newer Bun versions add it; it runs pending promise jobs between timers.
+
+```ts
+import { afterEach, expect, jest, test } from "bun:test"
+
+afterEach(() => {
+  jest.useRealTimers()
+})
+
+test("a debounced flush fires after 1 second", () => {
+  jest.useFakeTimers()
+  const flushed: string[] = []
+  setTimeout(() => flushed.push("batch"), 1000)
+
+  jest.advanceTimersByTime(999)
+  expect(flushed).toEqual([])
+  jest.advanceTimersByTime(1)
+  expect(flushed).toEqual(["batch"])
+})
+```
+
+Fake timers advance `Date.now()` too, so code that measures elapsed time sees the jump. They work
+well for a single timer. They get awkward with promises, because a timer callback and the `await`
+that follows it run in different steps:
+
+```ts
+import { expect, jest, test } from "bun:test"
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+async function twice(): Promise<string> {
+  await sleep(100)
+  await sleep(200)
+  return "done"
+}
+
+test("sleeps 100 then 200", async () => {
+  jest.useFakeTimers()
+  const result = twice()
+
+  jest.advanceTimersByTime(100) // first sleep fires...
+  await Promise.resolve() // ...but the second is only scheduled after the
+  await Promise.resolve() // microtask queue has run. Each await in the code needs a tick here.
+  jest.advanceTimersByTime(200)
+
+  expect(await result).toBe("done")
+  jest.useRealTimers()
+})
+```
+
+The number of `await Promise.resolve()` lines depends on how many awaits the code has between its
+sleeps. Add a log line or a helper in the code under test and the test breaks. On Bun 1.3.10 that is a
+sign to change the design, not the test. Newer Bun's `advanceTimersByTimeAsync` removes the manual ticks,
+but the test still depends on fake timers instead of an injected clock.
+
+## Inject the clock
+
+[The async lesson in M3](/m3/async/) built a fake `sleep` for a typed retry. Go further: make time a port.
+The retry loop takes `sleep` as an argument, and the rate limiter takes a `Clock`:
+
+```ts
+interface Clock {
+  now(): number
+}
+
+// Production: the real thing. Tests: a clock only they can move.
+const systemClock: Clock = { now: () => Date.now() }
+
+function fakeClock(start = 0): Clock & { advance(ms: number): void } {
+  let current = start
+  return { now: () => current, advance: (ms) => void (current += ms) }
+}
+
+function makeBucket(capacity: number, refillPerSec: number, clock: Clock) {
+  let tokens = capacity
+  let last = clock.now()
+  return {
+    tryTake(): boolean {
+      const now = clock.now()
+      tokens = Math.min(capacity, tokens + ((now - last) / 1000) * refillPerSec)
+      last = now
+      if (tokens < 1) return false
+      tokens -= 1
+      return true
+    },
+  }
+}
+
+const clock = fakeClock()
+const bucket = makeBucket(2, 1, clock)
+bucket.tryTake() // true
+bucket.tryTake() // true
+bucket.tryTake() // false: empty
+clock.advance(1000)
+bucket.tryTake() // true: one second refilled one token
+```
+
+An hour of simulated time takes a microsecond. No fake-timer API, no flakiness, no patching. It is the
+same idea as in [dependencies as types](/m5/dependencies/): a clock is a port.
+
+## Test the retry schedule
+
+A retry loop has two things worth testing: *how many* attempts happen, and *how long* it waits
+between them. Inject `sleep` and record what it was asked for:
+
+```ts
+import { expect, test } from "bun:test"
+
+async function retry<T>(
+  op: (attempt: number) => Promise<T>,
+  options: { maxAttempts: number; baseMs: number; sleep: (ms: number) => Promise<void> },
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await op(attempt)
+    } catch (error) {
+      if (attempt >= options.maxAttempts) throw error
+      await options.sleep(options.baseMs * 2 ** (attempt - 1))
+    }
+  }
+}
+
+test("waits 100, 200, 400 and gives up after the 4th attempt", async () => {
+  const sleeps: number[] = []
+  const sleep = async (ms: number) => void sleeps.push(ms)
+
+  await expect(retry(async () => Promise.reject(new Error("down")), { maxAttempts: 4, baseMs: 100, sleep })).rejects.toThrow("down")
+
+  expect(sleeps).toEqual([100, 200, 400]) // three waits for four attempts, none after the last
+})
+```
+
+Nothing waits. The test reads the schedule as data, so a wrong factor or an extra sleep after the
+final attempt is a failed `toEqual`, not a slow test.
+
+## Time zones and DST
+
+Two gotchas, briefly. A date string without an offset, like `"2026-03-29T02:30:00"`, is read in the
+*local* zone, so the same test gives different answers on a laptop and in CI. In `Europe/Berlin`
+that time does not exist on 29 March, because the clocks jump from 02:00 to 03:00, and
+`new Date(...)` quietly gives 03:30. Relay stores and compares timestamps as UTC milliseconds, and
+only formats for humans at the edge. When a test needs a zone, set it explicitly, at the top of
+the test file:
+
+```ts
+import { expect, test } from "bun:test"
+
+process.env.TZ = "Europe/Berlin" // before any Date is created
+
+test("02:30 on the spring-forward day does not exist", () => {
+  expect(new Date(2026, 2, 29, 2, 30).getHours()).toBe(3)
+})
+```
+
+<Aside type="caution" title="Do not test against the real clock">
+`expect(elapsed).toBeLessThan(150)` after a real 100 ms sleep fails on a busy CI machine.
+If you can only assert with a margin, you are testing the machine. Inject the clock.
+</Aside>
+
+## Exercise
+
+Local, because the grading is a set of broken implementations run by `bun test`. Copy `clock.ts`,
+`limiter.ts` and `retry.ts` unchanged and write your checks in `main.ts`.
+
+`checkBucket(make)` and `checkRetry(retry)` are tests packaged as functions. Both use injected time:
+`fakeClock` for the bucket, a recording `sleep` for the retry loop. The test file runs them against the
+correct code and against broken versions: a bucket that refills past capacity, drops partial time
+when polled, starts empty, or lets half a token through; a retry loop with a flat delay, one attempt
+too many, a sleep after the last attempt, the wrong error, or attempts that start at 0. The
+starter checks too little to see any of them.
+
+<Code code={clock} lang="ts" title="clock.ts" />
+<Code code={limiter} lang="ts" title="limiter.ts" />
+<Code code={retry} lang="ts" title="retry.ts" />
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Time is an input. Code that reads a global clock must be waited on or patched.
+- `setSystemTime(date)` freezes `Date` in Bun 1.3.10: reset it with `setSystemTime()` in `afterEach`.
+- `jest.useFakeTimers()` and `advanceTimersByTime` work for single timers, but chains of `await` need hand-counted microtask ticks.
+- Inject a `Clock` and a `sleep`. Tests move the clock and record the sleeps, and take no real time.
+- Assert the retry schedule as data: the delays, the number of attempts, no sleep after the last.
+- Store UTC milliseconds. Set `TZ` explicitly when a test depends on a zone.
+
+## Further reading
+
+- [Bun docs: Dates and times](https://bun.com/docs/test/dates-times): setSystemTime and fake timers, including the async variants in newer Bun.
+
+<ModuleProgress module="testing" title="T · Testing" current="testing/time" />

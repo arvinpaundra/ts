@@ -1,0 +1,88 @@
+---
+title: Components
+description: Every building block a lesson can use, rendered live with its usage.
+---
+import { Aside, Code, Steps, Tabs, TabItem } from "@astrojs/starlight/components"
+import Exercise from "../../components/Exercise.astro"
+import ModuleProgress from "../../components/ModuleProgress.astro"
+import Playground from "../../components/Playground.astro"
+
+Two kinds of component:
+
+- **Astro** components render to HTML at build time and ship no JavaScript.
+- **Effect UI** components (`effect/ui`) are interactive. Their logic is Effect code: a pure
+  `update`, Commands for side effects, Queries for data, Layers for services. Each one is mounted
+  into the page by `src/ui/mount.ts`.
+
+Callouts, steps, tabs and code blocks come from Starlight and are themed, not rebuilt.
+
+## Exercise · Effect UI
+
+Pure `update`, no side effects. Each exercise is one component in `src/ui/exercises/`, registered in `src/ui/mount.ts`.
+
+<Exercise name="exhaustive-switch" />
+
+<Code lang="mdx" code={`<Exercise name="exhaustive-switch" />`} />
+
+## Playground · Effect UI
+
+Monaco in an Effect UI mount (`AttachEditor`). Live errors and hover types come from TypeScript
+itself, running in Monaco's worker. **Run** (or <kbd>⌘</kbd> <kbd>↵</kbd>) compiles with the
+`Compiler` service and executes in the `Sandbox` service: a throwaway Web Worker with a 5 second
+limit. With `tests`, a hidden `tests.ts` is type-checked against your code and its `bun:test`
+tests run against it. The **.js** and **.d.ts** tabs show TypeScript's own emit.
+
+<Playground id="showcase" title="Playground" file="scratch.ts" code={`// Hover a name to see its type. Break something to see an error.
+export const retry = <A>(times: number, f: () => A): A => {
+  for (let i = 1; ; i++) {
+    try {
+      return f()
+    } catch (e) {
+      if (i >= times) throw e
+      console.log(\`attempt \${i} failed, retrying\`)
+    }
+  }
+}
+
+let calls = 0
+console.log(retry(3, () => (++calls < 3 ? (() => { throw new Error("flaky") })() : "ok")))
+`} />
+
+<Code lang="mdx" code={`import starter from "../exercises/m2-exhaustive/main.starter.ts?raw"
+import tests from "../exercises/m2-exhaustive/main.test.ts?raw"
+
+<Playground id="m2-exhaustive" title="Exercise" file="relay/events.ts" code={starter} tests={tests} />`} />
+
+## ModuleProgress · Effect UI
+
+Reads progress through a Query (`GetProgress`) and writes it with a Command (`ToggleLesson`),
+both backed by a `ProgressStore` service over `KeyValueStore` (`localStorage` in the browser,
+memory in tests). The toggle invalidates the query, so the list refreshes itself.
+
+<ModuleProgress module="m2" title="M2 · Modeling the domain" current="m2/discriminated-unions" />
+
+<Code lang="mdx" code={`<ModuleProgress module="m2" title="M2 · Modeling the domain" current="m2/discriminated-unions" />`} />
+
+## Starlight built-ins, themed
+
+<Aside type="note">A note.</Aside>
+<Aside type="tip">A tip.</Aside>
+<Aside type="caution">A caution.</Aside>
+<Aside type="danger">A danger.</Aside>
+
+<Steps>
+1. Write the failing test.
+2. Make it pass.
+3. Run `tsc --noEmit`.
+</Steps>
+
+<Tabs>
+  <TabItem label="bun">
+    <Code lang="sh" code="bun test" />
+  </TabItem>
+  <TabItem label="tsc">
+    <Code lang="sh" code="bunx tsc --noEmit" />
+  </TabItem>
+</Tabs>
+
+Keys use the native element: <kbd>⌘</kbd> <kbd>K</kbd> opens search.

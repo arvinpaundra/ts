@@ -1,0 +1,203 @@
+---
+title: "ps, logs, stop: JSON-RPC as a discriminated union"
+description: "Give tsbox's CLI and monitors a typed protocol: newline-delimited JSON-RPC, a method table that infers each call's result, and decoders for everything that arrives."
+sidebar:
+  label: "7 · ps, logs, stop: JSON-RPC as a discriminated union"
+  order: 7
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-07-protocol/main.starter.ts?raw"
+import pipe from "../../../exercises/os-07-protocol/pipe.ts?raw"
+import tests from "../../../exercises/os-07-protocol/main.test.ts?raw"
+
+Relay's first internal API was "send some JSON, get some JSON". A caller sent `{ "stop": "web" }`, and the answer was
+sometimes `{ "ok": true }`, sometimes `{ "stopped": "yes" }` and sometimes the bare text `error`. Two requests in
+flight swapped their answers, because nothing said which reply belonged to which request. Every caller wrote its own
+guesses about the shape, and the guesses disagreed.
+
+tsbox's monitors need a real protocol for `tsbox ps`, `tsbox logs` and `tsbox stop`. Instead of inventing one, tsbox
+uses JSON-RPC 2.0, a small public standard, and puts the types on top. The socket from lesson 6 carries it.
+
+## JSON-RPC 2.0 in one screen
+
+A request names a method, carries parameters and an id. A response carries the same id and either a `result` or an
+`error`, never both:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"stop","params":{"id":"web","graceMs":500}}
+{"jsonrpc":"2.0","id":7,"result":{"stopped":true}}
+{"jsonrpc":"2.0","id":8,"method":"logs","params":{"id":"nope","tail":10}}
+{"jsonrpc":"2.0","id":8,"error":{"code":1,"message":"no such container: nope"}}
+```
+
+The standard also reserves error codes: `-32700` parse error, `-32600` invalid request, `-32601` method not found,
+`-32602` invalid params and `-32603` internal error. The whole block from `-32768` to `-32000` is reserved, so codes of your own must stay outside it.
+
+## Framing: one message per line
+
+A socket is a stream of bytes, with no message boundaries. Lesson 6 already showed that a chunk is not a line, so the
+protocol takes the simplest framing there is: one JSON message per line, ended by `"\n"`. `JSON.stringify` never emits
+a raw newline (newlines inside strings become `\n`), so a line is always a whole message. Both sides run chunks
+through the same line splitter, and a partial line at the end of a connection is dropped, since a half message is
+garbage and not a request.
+
+## A method table that infers
+
+The central type is one table. It says, for each method, what its params and its result are:
+
+```ts
+interface Methods {
+  readonly ps: { readonly params: { readonly all: boolean }; readonly result: readonly { readonly id: string }[] }
+  readonly logs: { readonly params: { readonly id: string; readonly tail: number }; readonly result: readonly string[] }
+  readonly stop: { readonly params: { readonly id: string; readonly graceMs: number }; readonly result: { readonly stopped: boolean } }
+}
+
+type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E }
+
+declare function call<M extends keyof Methods>(method: M, params: Methods[M]["params"]): Promise<Result<Methods[M]["result"], string>>
+
+const stopped = await call("stop", { id: "web", graceMs: 500 })
+if (stopped.ok) console.log(stopped.value.stopped)
+
+// @ts-expect-error: "restart" is not a method in the table
+await call("restart", { id: "web" })
+
+// @ts-expect-error: graceMs must be a number
+await call("stop", { id: "web", graceMs: "500" })
+```
+
+`M` is inferred from the first argument. `Methods[M]["params"]` then checks the second one, and
+`Methods[M]["result"]` is what the promise holds. One generic function gives every method its own signature, and
+adding a method to the table adds it everywhere. The table is the single place that says what the protocol is.
+
+The handler side is a mapped type over the same table ([mapped types](/m4/mapped/)). A server must provide exactly one
+handler per method, and each handler's types come from the table:
+
+```ts
+interface Methods {
+  readonly ps: { readonly params: { readonly all: boolean }; readonly result: readonly string[] }
+  readonly stop: { readonly params: { readonly id: string }; readonly result: { readonly stopped: boolean } }
+}
+
+type Handlers = { readonly [M in keyof Methods]: (params: Methods[M]["params"]) => Promise<Methods[M]["result"]> }
+
+// @ts-expect-error: the handler for "stop" is missing
+const incomplete: Handlers = {
+  async ps() {
+    return []
+  },
+}
+```
+
+Forget a handler and the compiler says so. Change a result type and every handler and every caller that disagrees
+fails to compile.
+
+## The types do not cross the wire
+
+Here is the catch. The method table is a promise made by the compiler of *this* program. The bytes that arrive were
+written by another process, maybe another version of tsbox. Types vanish at runtime, so a result typed as
+`{ stopped: boolean }` is only that if somebody checked.
+
+So the table is paired with decoders: a function from `unknown` to `Result<T, string>` for each method's params and for
+each method's result. They are typed with the same mapped-type trick, so a decoder whose output does not match the
+table does not compile:
+
+```ts
+interface Methods {
+  readonly stop: { readonly params: { readonly id: string; readonly graceMs: number }; readonly result: { readonly stopped: boolean } }
+}
+
+type Decoder<T> = (input: unknown) => { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string }
+
+const decodeStopResult: Decoder<Methods["stop"]["result"]> = (input) => {
+  if (typeof input !== "object" || input === null) return { ok: false, error: "result: expected object" }
+  const stopped = (input as Record<string, unknown>)["stopped"]
+  if (typeof stopped !== "boolean") return { ok: false, error: "result.stopped: expected boolean" }
+  return { ok: true, value: { stopped } }
+}
+```
+
+That `as Record<string, unknown>` is the one cast the decoders need, and it is safe because the line before it proved
+the value is a non-null object. In the exercise a small `isRecord` guard does the same without the cast.
+
+The response itself becomes a discriminated union once it is decoded. On the wire the two shapes are told apart by
+which field is present. In tsbox they are tagged, so a `switch` is exhaustive ([discriminated unions](/m2/discriminated-unions/)):
+
+```ts
+type RpcResponse =
+  | { readonly _tag: "Ok"; readonly id: number; readonly result: unknown }
+  | { readonly _tag: "Err"; readonly id: number | null; readonly error: { readonly code: number; readonly message: string } }
+
+function describe(response: RpcResponse): string {
+  switch (response._tag) {
+    case "Ok":
+      return `reply to ${response.id}`
+    case "Err":
+      return `error ${response.error.code}: ${response.error.message}`
+  }
+}
+```
+
+The `Err` id can be `null`: a server that could not even parse the request does not know its id. A response with a
+null id cannot be matched to any call, so the client ignores it. A caller that needs a deadline puts a timeout around
+`call` ([retry and timeout](/m3/async/)).
+
+## Correlation: ids and the pending map
+
+The client numbers its requests. It keeps a map from id to "what to do with the answer", writes the request, and
+returns a promise. A background loop reads response lines, decodes them and settles the promise with the matching
+id. Because replies are matched by id and not by order, a server may answer in any order, and two calls in flight
+cannot swap results.
+
+What a call resolves to is also a union, `Result<T, RpcError>`, where `RpcError` is one of three tagged cases
+([errors as values](/m2/errors/)): `Remote` (the server answered with an error), `Protocol` (the answer was not the
+shape the table promised) and `Closed` (the connection ended). A connection that ends while calls are waiting must
+settle all of them with `Closed`. Otherwise `tsbox stop` hangs forever on a monitor that died mid-request.
+
+## The server: a dispatch table
+
+The server reads a line and answers with exactly one line, always, and never throws. The order of the checks is the
+protocol: invalid JSON is `-32700`, a message that is not a request is `-32600`, a method not in the table is
+`-32601`, params that fail their decoder are `-32602`, and then the handler runs. A handler may throw an `RpcFailure`
+with its own code and message (`no such container`). Any other exception becomes `-32603 Internal error` with a fixed
+message, never the exception's text: a stack trace or a path from the monitor does not belong in a reply.
+
+One subtle point is the method lookup. `"toString" in handlers` is true for every object, so a request for the method
+`toString` would find a function. The lookup uses `Object.hasOwn` on the table instead.
+
+The client and the server do not know about sockets. Both take a *duplex*: an async iterable of incoming text and a
+`write` method. `Bun.listen` and `Bun.connect` from lesson 6 can be adapted to that shape in a few lines, and tests
+use `pipe.ts`, a pair of in-memory ends where one side's writes are the other side's input. The server reads requests
+one at a time, which keeps its logic simple. The cost is that a slow `stop` blocks a `ps` on the same connection, and
+each CLI command opens its own connection, so that rarely matters.
+
+## Exercise
+
+Local, because it has three source files. Copy `main.starter.ts` into the Relay project from
+[tooling](/m1/tooling/) as `main.ts`, copy `pipe.ts` unchanged, add the test file, and run `bun test`.
+
+You write the encoders, the decoders for `unknown`, the line splitter, the `RpcClient` and the dispatch table. The
+starter sends no `jsonrpc` field or newline, trusts every param and result with a cast, hands the answers to waiting
+calls in order instead of by id, never reports `Closed`, and its `dispatch` throws on a bad request. The tests run the
+client and the server against each other in memory and also use a hand-written server that answers out of order and
+one that sends a wrong-shaped result. The type checks (`@ts-expect-error` on a bad method and bad params) are part of
+the test file.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={pipe} lang="ts" title="pipe.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- JSON-RPC 2.0 gives a request/response shape, ids, and reserved error codes. One JSON message per line is enough framing for a socket.
+- One `Methods` table is the single source of truth. `call<M extends keyof Methods>` infers each result, and a mapped `Handlers` type forces a handler for every method.
+- Types do not cross the wire: decode params and results from `unknown`, and report a bad shape as a `Protocol` error.
+- Decode a response into a tagged union, match answers to calls by id, and settle everything with `Closed` when the connection ends.
+- The server never throws and never leaks: every request gets one response line, and unexpected errors become `-32603 Internal error`.
+
+## Further reading
+
+- [JSON-RPC 2.0 Specification](https://www.jsonrpc.org/specification): requests, responses and reserved error codes.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/protocol" />

@@ -1,0 +1,190 @@
+---
+title: "Typing an untyped library"
+description: "Write the .d.ts for a vendored JavaScript library: overloads for callback APIs, options bags, wildcard modules, and why the shorthand gives you any."
+sidebar:
+  label: "2 · Typing an untyped library"
+  order: 2
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import legacy from "../../../exercises/d-02-untyped-js/legacy-sig.js?raw"
+import dts from "../../../exercises/d-02-untyped-js/legacy-sig.starter.d.ts?raw"
+import sqlDts from "../../../exercises/d-02-untyped-js/sql.starter.d.ts?raw"
+import main from "../../../exercises/d-02-untyped-js/main.starter.ts?raw"
+import misuse from "../../../exercises/d-02-untyped-js/misuse.ts?raw"
+import tests from "../../../exercises/d-02-untyped-js/main.test.ts?raw"
+
+A partner signs the webhooks Relay receives with a small JavaScript library, `legacy-sig.js`, that they hand out
+as a file. It has no types and no npm package. Relay imports it, and with `strict` on, `tsc` stops at the first
+import: `Could not find a declaration file for module './legacy-sig.js'`. The file "implicitly has an `any` type".
+
+You have three ways forward, from worst to best: silence the error, declare the module as `any`, or write its
+declaration file. Only the last one catches a bug when someone calls `sign(42, "body")`.
+
+## What the error means
+
+TypeScript does not read `.js` files here (the course config has no `allowJs`). For an import of `./legacy-sig.js`
+it looks next to the file for `legacy-sig.ts` and then `legacy-sig.d.ts`. A `.d.ts` is a file with only
+declarations: types, no code. Find one and the import is typed by it. Find nothing and, under `noImplicitAny`
+(part of `strict`), the import is an error.
+
+Because the `.d.ts` sits next to the `.js` and has the same base name, it is found without any setting. The
+specifier stays `./legacy-sig.js`, and Bun runs the real JavaScript file.
+
+## Read the JavaScript first
+
+A declaration file describes what the code does, so read the code. The part of `legacy-sig.js` that matters is
+what it returns, what it accepts, and how its arguments change meaning:
+
+<Code code={legacy} lang="js" title="legacy-sig.js" />
+
+Three things to extract:
+
+1. `sign(secret, body, options)` takes an optional options bag and always returns a string.
+2. `verify` has three call shapes. Without a callback it returns a boolean. With one, it returns nothing and
+   calls `callback(error, ok)`. The `options` argument can be skipped.
+3. `parseHeader` returns an object or `null`.
+
+## Options bags and literal unions
+
+An options bag becomes an interface with optional properties. When the JavaScript checks a string against known
+values, use a union of literals, not `string`:
+
+```ts
+export type Algorithm = "sha256" | "sha1"
+export type Encoding = "hex" | "base64"
+
+export interface SignOptions {
+  algorithm?: Algorithm
+  encoding?: Encoding
+  prefix?: boolean
+}
+
+export declare function sign(secret: string, body: string, options?: SignOptions): string
+
+export const ok: string = sign("whsec", "{}", { algorithm: "sha1" })
+// @ts-expect-error: "md5" is not an algorithm the library knows
+export const bad: string = sign("whsec", "{}", { algorithm: "md5" })
+```
+
+`declare function` here is `declare` from lesson 1: a signature with no body. In a `.d.ts` file every top-level
+`export function` is already ambient, so the keyword is optional there, but in a `.ts` file you need it.
+
+The bug this prevents: `algorithm: "md5"` reaches the library, which throws at runtime from inside `createHmac`.
+
+## Overloads for call shapes
+
+`verify` takes a different number of arguments and returns a different type in each shape. One signature with
+optional parameters can't say "no callback means boolean, a callback means void". Overloads can: several signatures
+and no body.
+
+```ts
+type VerifyCallback = (error: Error | null, ok: boolean) => void
+
+export declare function verify(secret: string, body: string, signature: string): boolean
+export declare function verify(secret: string, body: string, signature: string, callback: VerifyCallback): void
+export declare function verify(
+  secret: string,
+  body: string,
+  signature: string,
+  options: { algorithm?: "sha256" | "sha1" },
+  callback: VerifyCallback
+): void
+
+export const sync: boolean = verify("s", "b", "sha256=ab")
+verify("s", "b", "sha256=ab", (error, ok) => {
+  // `error` is Error | null and `ok` is boolean, with no annotations written here
+  console.log(error?.message, ok)
+})
+// @ts-expect-error: options without a callback is not a shape the library supports
+verify("s", "b", "sha256=ab", { algorithm: "sha1" })
+```
+
+TypeScript tries the overloads from top to bottom and uses the first that fits. Put the most specific one first.
+The callback's parameters get their types from the overload, so a caller doesn't annotate them. A shape that has
+no overload is an error, which is exactly what you want when the JavaScript only handles three.
+
+## ES exports and `export =`
+
+Match the declaration to how the JavaScript exports. `legacy-sig.js` uses ES `export` statements, so the `.d.ts`
+uses `export` too. Old CommonJS libraries that set `module.exports = fn` are typed with `export = fn`, and importing
+them can need `esModuleInterop` to import. New code in this course is ESM only, so write named exports and skip `export =`.
+
+The declaration is a promise, and a wrong one passes `tsc`. If you write `export default function sign()` in the
+`.d.ts` but the JavaScript only has the named export, this compiles and Bun fails on import with
+`SyntaxError: Missing 'default' export in module`. Test the declaration against the real file, as the exercise does.
+
+## Wildcard modules
+
+Not every import is JavaScript. Bun can import a `.sql` file as text with an import attribute, and `tsc` has never
+heard of `.sql`. A **wildcard module** declares a type for every specifier that matches the pattern:
+
+```typescript title="sql.d.ts (a script, so the declaration is global)"
+declare module "*.sql" {
+  const text: string
+  export default text
+}
+```
+
+```typescript title="main.ts"
+import insertJob from "./insert-job.sql" with { type: "text" }
+
+export const statement: string = insertJob.trim()
+```
+
+The same trick types images (`declare module "*.png"`) and anything else a bundler turns into a value. As in
+lesson 1, the file must be a script. A wildcard inside a module is an error: `Invalid module name in augmentation`.
+
+## The shorthand, and why it gives you `any`
+
+The fastest way to quiet `Could not find a declaration file` is a shorthand declaration with no body:
+
+```typescript title="shorthand.d.ts"
+declare module "legacy-pkg"
+```
+
+Every import from `legacy-pkg` now compiles, and every imported name is `any`: `sign(1, 2, 3)`, `legacy.whatever.you.like`,
+all accepted. It is useful as a first step while you migrate. It is not a type, and `any` is contagious: a value
+that came from an `any` call can flow into Relay's typed functions without a check. The shorthand also
+only works for a bare package name. It can't name a relative path such as `./legacy-sig.js`, for that you write the file
+next to it, as in the exercise.
+
+<Aside type="tip" title="Narrow it at the edge">
+Even with a full declaration, the data a library returns from the network is still `unknown` in spirit.
+Parse it with the validators from [M2](/m2/parsing/) before it enters the core.
+</Aside>
+
+## Exercise
+
+Copy these files into the Relay project in one folder, such as `src/declarations/untyped-js/`. Add `legacy-sig.js`
+and `insert-job.sql` too (they are the vendored library and the query). Rename each `x.starter.y` file to `x.y`:
+`legacy-sig.starter.d.ts`, `sql.starter.d.ts` and `main.starter.ts`.
+
+Write `legacy-sig.d.ts` and `sql.d.ts` so that `main.ts` and `misuse.ts` type-check and the lines in `misuse.ts`
+stay errors. Run `bun test` in that folder. The tests also run the real JavaScript through your types.
+
+<Code code={dts} lang="ts" title="legacy-sig.d.ts" />
+<Code code={sqlDts} lang="ts" title="sql.d.ts" />
+<Code code={main} lang="ts" title="main.ts" />
+<Code code={misuse} lang="ts" title="misuse.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+The starter types every export as `any`, the shorthand's behavior, so `misuse.ts` reports a list of
+unused `@ts-expect-error` lines, and `main.ts` can't infer the callback's parameters. Each real type you add removes some of them.
+
+## Recap
+
+- No `.d.ts` next to a `.js` import is an error under `strict`. A `legacy-sig.d.ts` next to `legacy-sig.js` is found automatically.
+- Read the JavaScript, then describe it: options bags are interfaces, known strings are literal unions.
+- Overloads describe call shapes. The first matching signature wins, so order them specific first.
+- Match the JavaScript's exports. A wrong declaration passes `tsc` and fails at runtime, so test against the real file.
+- `declare module "*.sql"` types a non-code import, and it must be in a script file.
+- `declare module "pkg"` makes everything `any`. Treat it as a stopgap.
+
+## Further reading
+
+- [TypeScript handbook: Modules reference, ambient modules](https://www.typescriptlang.org/docs/handbook/modules/reference.html#ambient-modules): wildcard and shorthand module declarations.
+- [TypeScript handbook: Modules reference, export =](https://www.typescriptlang.org/docs/handbook/modules/reference.html#export--and-import--require): typing CommonJS-style exports.
+- [TypeScript handbook: Declaration Files, by example](https://www.typescriptlang.org/docs/handbook/declaration-files/by-example.html): overloaded function declarations.
+
+<ModuleProgress module="declarations" title="D · Declarations & packaging" current="declarations/untyped-js" />

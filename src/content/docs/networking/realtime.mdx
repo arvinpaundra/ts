@@ -1,0 +1,323 @@
+---
+title: "Server-sent events and WebSockets"
+description: "Push job status to the dashboard: an SSE stream that survives reconnects, and a typed WebSocket subscribe protocol."
+sidebar:
+  label: "4 · Server-sent events and WebSockets"
+  order: 4
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/n-04-realtime/main.starter.ts?raw"
+import tests from "../../../exercises/n-04-realtime/main.test.ts?raw"
+
+The Relay dashboard shows job status, and today it polls `GET /jobs/:id` every two seconds for every
+visible job. Fifty open dashboards make twenty-five requests a second that mostly answer "no change".
+The server knows the moment a job changes, so it should say so.
+
+HTTP has two ways to push. **Server-sent events** (SSE) keep one response open and write events into it.
+It goes one way, from the server to the client, over plain HTTP. A **WebSocket** is a two-way channel
+that starts as an HTTP request and then stops being HTTP. Relay uses SSE for "tell me everything" and a
+WebSocket where the client also needs to talk ("now watch job 7, stop watching job 3").
+
+## SSE: a response that does not end
+
+An SSE response has the content type `text/event-stream`, and its body is text in a fixed format. An
+event is a few `field: value` lines, and a blank line ends it:
+
+```sh
+retry: 1000
+
+id: 3
+event: job
+data: {"id":3,"jobId":"j1","status":"done"}
+
+: a comment line, ignored by clients (useful as a heartbeat)
+
+```
+
+- `data:` is the payload. Relay sends JSON. A payload may span several `data:` lines.
+- `event:` names the event type, so the client can listen for `job` separately.
+- `id:` is the event's id. The client remembers the last one it saw.
+- `retry:` tells the client how many milliseconds to wait before it reconnects.
+- A line starting with `:` is a comment. A comment every 15 seconds keeps proxies from closing an idle stream. `Bun.serve` also closes a connection after 10 seconds without traffic by default, so on Bun send the heartbeat more often than that, raise `idleTimeout`, or call `server.timeout(request, 0)` for the stream's request.
+
+Framing is a pure function, so test it on its own:
+
+```ts
+interface JobEvent {
+  readonly id: number
+  readonly jobId: string
+  readonly status: "queued" | "running" | "done" | "failed"
+}
+
+function formatSse(event: JobEvent): string {
+  return `id: ${event.id}\nevent: job\ndata: ${JSON.stringify(event)}\n\n`
+}
+```
+
+`JSON.stringify` never emits a raw newline, so `data:` stays on one line. The final `\n\n` is the part
+people forget, and without it the client never sees the event.
+
+## Writing into a `ReadableStream`
+
+A `Response` takes a `ReadableStream` as its body (see [Web Streams](/concurrency/web-streams/)).
+Keep the stream's controller, and `enqueue` bytes into it whenever an event happens:
+
+```ts
+const encoder = new TextEncoder()
+const streams = new Set<ReadableStreamDefaultController<Uint8Array>>()
+
+function events(): Response {
+  const ref: { controller?: ReadableStreamDefaultController<Uint8Array> } = {}
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      ref.controller = controller
+      streams.add(controller)
+      controller.enqueue(encoder.encode("retry: 1000\n\n"))
+    },
+    cancel() {
+      if (ref.controller !== undefined) streams.delete(ref.controller)
+    },
+  })
+  return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } })
+}
+
+function broadcast(frame: string): void {
+  const bytes = encoder.encode(frame)
+  for (const controller of streams) {
+    try {
+      controller.enqueue(bytes)
+    } catch {
+      streams.delete(controller) // the stream is already closed
+    }
+  }
+}
+```
+
+Two details matter here. `cancel()` runs when the client disconnects, so forget the controller
+there. Otherwise `streams` grows with every dead tab and `enqueue` throws on closed streams.
+And the first `enqueue` is not decoration: with an empty body Bun does not send the response
+headers until the first byte, so a client calling `fetch()` would wait for the first event
+before it saw the response. Writing `retry:` straight away sends the headers at once.
+
+<Aside type="note" title="Backpressure on a slow client">
+`enqueue` does not wait. A client on a bad connection lets its queue grow in the server's memory.
+For Relay's small status events that is fine. For large or fast streams, use a `pull`-based stream, as in
+[backpressure](/concurrency/backpressure/), so that the stream asks for data only when the client has read the last chunk.
+</Aside>
+
+## Reconnecting without losing events
+
+Connections drop: a laptop sleeps, a deploy restarts the server. A browser's `EventSource`
+reconnects by itself after the `retry` delay, and sends the `id` of the last event it saw in the
+`Last-Event-ID` header. The server's job is to replay what the client missed:
+
+```ts
+declare const history: readonly { readonly id: number }[]
+
+function parseLastEventId(header: string | null): number {
+  if (header === null) return 0
+  const id = Number(header)
+  return Number.isInteger(id) && id > 0 ? id : 0
+}
+
+function missed(request: Request) {
+  const lastId = parseLastEventId(request.headers.get("last-event-id"))
+  return history.filter((event) => event.id > lastId)
+}
+```
+
+The header comes from the network, so it is `string | null` and can say anything (`"abc"`, `"-4"`).
+Parse it like any other input: bad values mean "start from the beginning". This only works if
+ids grow with every event, and if the server keeps enough history. Relay keeps all events in
+memory, which is fine for a lesson. A real server would keep the last few thousand, or a
+database, and decide what to do when the client's id is older than anything it kept.
+
+The browser side needs no library:
+
+```js
+const source = new EventSource("/events")
+source.addEventListener("job", (message) => {
+  const event = JSON.parse(message.data) // still unknown: decode it as in lesson 2
+  console.log(event)
+})
+```
+
+`EventSource` can only send `GET` and cannot set headers, which is a reason to use a WebSocket when
+you need to authenticate with something other than a cookie.
+
+## WebSockets in `Bun.serve`
+
+A WebSocket starts as a `GET` with `Upgrade: websocket`. In a route you call `server.upgrade(request)`.
+If it returns `true`, Bun has taken the connection over, and the handler returns nothing. After that
+the `websocket` handlers get the messages, not the routes:
+
+```ts
+interface WsData {
+  readonly clientId: string
+}
+
+const server: Bun.Server<WsData> = Bun.serve({
+  port: 0,
+  routes: {
+    "/ws": (request, srv) => {
+      if (srv.upgrade(request, { data: { clientId: crypto.randomUUID() } })) return undefined
+      return new Response("upgrade failed", { status: 400 })
+    },
+  },
+  websocket: {
+    open(ws) {
+      ws.send(JSON.stringify({ hello: ws.data.clientId }))
+    },
+    message(ws, message) {
+      // `message` is string | Buffer: a text frame or a binary frame
+      ws.send(typeof message === "string" ? message : "binary frames are not supported")
+    },
+    close(ws, code, reason) {
+      console.log(ws.data.clientId, "left", code, reason)
+    },
+  },
+})
+
+await server.stop(true)
+```
+
+`data` is per-connection state that you attach at upgrade time and read as `ws.data`. Annotating
+the server as `Bun.Server<WsData>` is how TypeScript learns its type. Without the annotation,
+`upgrade(request, { data })` is an error.
+
+## Topics: publish and subscribe
+
+A job-status feed is "send this to everyone who watches job 7". Bun has that built in. A socket
+subscribes to a topic (any string), and `server.publish(topic, data)` sends to all subscribers:
+
+```ts
+const server = Bun.serve({
+  port: 0,
+  fetch: () => new Response("n"),
+  websocket: {
+    message(ws, message) {
+      if (message === "watch") ws.subscribe("job:j1")
+      if (message === "unwatch") ws.unsubscribe("job:j1")
+    },
+  },
+})
+
+server.publish("job:j1", JSON.stringify({ type: "event" }))
+await server.stop(true)
+```
+
+Bun cleans up a closed socket's subscriptions for you. Without topics, Relay would keep its own
+`Map<jobId, Set<ws>>` and remove sockets on `close`: the same leak as the dead SSE streams above.
+
+## A protocol is two discriminated unions
+
+Both directions carry JSON, and each direction has a closed set of messages. Make them types, as
+in [discriminated unions](/m2/discriminated-unions/):
+
+```ts
+type JobStatus = "queued" | "running" | "done" | "failed"
+interface JobEvent {
+  readonly id: number
+  readonly jobId: string
+  readonly status: JobStatus
+}
+
+type ClientMessage =
+  | { readonly type: "subscribe"; readonly jobId: string }
+  | { readonly type: "unsubscribe"; readonly jobId: string }
+
+type ServerMessage =
+  | { readonly type: "subscribed"; readonly jobId: string }
+  | { readonly type: "unsubscribed"; readonly jobId: string }
+  | { readonly type: "event"; readonly event: JobEvent }
+  | { readonly type: "error"; readonly reason: "bad_json" | "bad_message" }
+
+function describe(message: ServerMessage): string {
+  switch (message.type) {
+    case "subscribed":
+      return `watching ${message.jobId}`
+    case "unsubscribed":
+      return `stopped ${message.jobId}`
+    case "event":
+      return `${message.event.jobId} is ${message.event.status}`
+    case "error":
+      return `server rejected a frame: ${message.reason}`
+  }
+}
+```
+
+Add a message to the union, and every `switch` that lacks a case stops compiling. That is the
+reason to write a protocol as a union and not as a pile of `if (msg.type === ...)` checks.
+
+## Incoming frames are `unknown`
+
+The types above describe what *you* send. What arrives is bytes. A client can send a binary frame,
+invalid JSON, or valid JSON of the wrong shape, and the server must survive all three. It is the same
+boundary as [lesson 2](/networking/boundary/), on a socket:
+
+```ts
+type ClientMessage =
+  | { readonly type: "subscribe"; readonly jobId: string }
+  | { readonly type: "unsubscribe"; readonly jobId: string }
+
+type Parsed =
+  | { readonly ok: true; readonly value: ClientMessage }
+  | { readonly ok: false; readonly reason: "bad_json" | "bad_message" }
+
+function parseClientMessage(data: string | Buffer): Parsed {
+  if (typeof data !== "string") return { ok: false, reason: "bad_message" }
+  let json: unknown
+  try {
+    json = JSON.parse(data)
+  } catch {
+    return { ok: false, reason: "bad_json" }
+  }
+  if (typeof json !== "object" || json === null) return { ok: false, reason: "bad_message" }
+  const type: unknown = Reflect.get(json, "type")
+  const jobId: unknown = Reflect.get(json, "jobId")
+  if (typeof jobId !== "string" || jobId === "") return { ok: false, reason: "bad_message" }
+  if (type === "subscribe") return { ok: true, value: { type, jobId } }
+  if (type === "unsubscribe") return { ok: true, value: { type, jobId } }
+  return { ok: false, reason: "bad_message" }
+}
+```
+
+`type === "subscribe"` narrows `type` from `unknown` to the literal, so `{ type, jobId }` is a
+valid `ClientMessage` with no cast. When parsing fails, reply with an `error` message and keep the
+socket open. Closing it makes a client with one bug reconnect in a loop, and an attacker's garbage
+should cost you one small reply each.
+
+The client must do the same for messages from the server. A browser tab runs old code against a new
+server after every deploy, so "the server always sends valid JSON" is not a safe assumption.
+
+## Exercise
+
+This is a local exercise: it opens real sockets. Copy both files into the Relay project in one folder,
+such as `src/networking/realtime/`, rename `main.starter.ts` to `main.ts`, and run `bun test`. The tests
+connect with `fetch` (reading the SSE stream) and with `new WebSocket`, both on port 0.
+
+<Code code={starter} lang="ts" title="main.starter.ts (rename to main.ts)" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+The starter formats frames wrongly, ignores `Last-Event-ID` and has no WebSocket. Fix the two
+parsers and the framing first (their tests need no server), then the SSE stream, then the socket.
+
+## Recap
+
+- SSE is a response with `content-type: text/event-stream` that stays open. A frame is `id:`, `event:`,
+  `data:` lines and a blank line. Write one early (`retry:`) so the headers are sent.
+- Forget a stream in `cancel()`. After a drop, `EventSource` reconnects and sends `Last-Event-ID`:
+  replay what is newer, and parse the header like any input.
+- In `Bun.serve`, `server.upgrade(request)` turns a route into a WebSocket. The `websocket` handlers
+  get `message`, `open` and `close`. Type the per-socket `data` with `Bun.Server<Data>`.
+- `ws.subscribe(topic)` and `server.publish(topic, data)` are the built-in publish/subscribe.
+- Write both directions of a protocol as discriminated unions, and parse every incoming frame as
+  `unknown`. Reply to a bad frame with an error message, and keep the socket open.
+
+## Further reading
+
+- [Server-sent events (HTML Standard)](https://html.spec.whatwg.org/multipage/server-sent-events.html): the event-stream format and reconnection rules.
+- [WebSockets (Bun)](https://bun.com/docs/runtime/http/websockets): upgrading a request and the websocket handlers.
+
+<ModuleProgress module="networking" title="N · Networking" current="networking/realtime" />

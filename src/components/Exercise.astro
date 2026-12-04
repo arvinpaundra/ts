@@ -1,0 +1,7 @@
+---
+import Island from "./Island.astro"
+import type { MountName } from "../ui/mount.ts"
+type ExerciseName = Extract<MountName, `exercise/${string}`> extends `exercise/${infer N}` ? N : never
+interface Props { name: ExerciseName }
+---
+<Island name={`exercise/${Astro.props.name}`} />

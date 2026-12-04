@@ -1,0 +1,23 @@
+---
+title: "M5 · Architecture with types"
+description: "Relay becomes a real service: dependencies are types, errors accumulate in the signature, resources are always released."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay becomes a real service: dependencies are types, errors accumulate in the signature, resources are always released. The capstone wires them together: Relay's worker with injected dependencies, a typed error union, and guaranteed cleanup on shutdown.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Dependencies as types: ports and requirements](/m5/dependencies/) |
+| 2 | [Accumulating error unions](/m5/error-unions/) |
+| 3 | [`using`, `await using` and `Symbol.dispose`](/m5/using/) |
+| 4 | [Cancellation with `AbortSignal`](/m5/cancellation/) |
+| 5 | [Variance in service interfaces](/m5/variance-services/) |
+| 6 | [Type-checking performance](/m5/performance/) |
+| 7 | [Capstone: Relay's worker, with injected dependencies, typed errors and cleanup on shutdown](/m5/capstone/) |

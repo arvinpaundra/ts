@@ -1,0 +1,174 @@
+---
+title: "The ambient world"
+description: "Names that exist without an import: declare, script and module files, declare global, lib, types and typeRoots."
+sidebar:
+  label: "1 · The ambient world"
+  order: 1
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import globals from "../../../exercises/d-01-ambient/globals.starter.d.ts?raw"
+import main from "../../../exercises/d-01-ambient/main.starter.ts?raw"
+import misuse from "../../../exercises/d-01-ambient/misuse.ts?raw"
+import tests from "../../../exercises/d-01-ambient/main.test.ts?raw"
+
+Relay's release script builds one bundle and stamps it. The bundler replaces `__RELAY_VERSION__` and
+`__BUILD_TIME__` with string literals, so the startup log can say which build is running. In the source they look
+like variables nobody declared. `tsc` reports `Cannot find name '__RELAY_VERSION__'`, and the usual fix, a cast
+or `// @ts-ignore`, turns off the check for that line.
+
+The right fix is to tell the compiler that the name exists. This lesson covers how: `declare`, what makes a
+file global or local, and which settings decide what is in scope before you write a line.
+
+## `declare`: a type without a value
+
+`declare` says "this exists at runtime, trust me" and emits no code. It adds a name to the type world only:
+
+```ts
+declare const __RELAY_VERSION__: string
+declare function gtag(event: string): void
+declare class LegacyQueue {
+  size(): number
+}
+
+export const banner: string = `relay ${__RELAY_VERSION__}`
+export const n: number = new LegacyQueue().size()
+gtag("start")
+```
+
+Nothing checks the claim. If the bundler does not define `__RELAY_VERSION__`, the build passes and the
+program throws a `ReferenceError` at startup. The declaration is only as true as your build. That is why the
+exercise below keeps declarations few and puts them in one file.
+
+## Script files and module files
+
+TypeScript treats a file as a **module** if it has a top-level `import` or `export`. Any other file is a **script**,
+and its top-level names go into the global scope. For `.d.ts` files this is the difference between a declaration
+that works and one that does nothing:
+
+```ts title="globals.d.ts (a script: no import or export)"
+declare const __BUILD_TIME__: string
+```
+
+```ts title="globals.d.ts (a module: the names stay inside)"
+export {}
+declare const __BUILD_TIME__: string // not visible to other files
+```
+
+A single `export {}` is enough to turn a global declaration into a private one, and the error you get in
+another file is `Cannot find name`, which does not hint at the cause. If a global declaration seems to be ignored,
+look for a stray `import` or `export` first. The course's `moduleDetection: "force"` (lesson 1 of M1) makes
+every `.ts` file a module, but it never applies to `.d.ts` files, which are scripts unless they import or export.
+
+## `declare global`
+
+A module that needs both an import and a global uses `declare global`. Its body is added to the global scope:
+
+```ts
+import type { Server } from "bun"
+
+declare global {
+  const __RELAY_VERSION__: string
+  var relayServer: Server<undefined> | undefined
+  namespace NodeJS {
+    interface ProcessEnv {
+      RELAY_PORT?: string
+    }
+  }
+}
+
+export const port: string | undefined = process.env.RELAY_PORT
+```
+
+The same rule as in [M4's augmentation lesson](/m4/augmentation/) holds: the file must be a module for
+`declare global` to be allowed. Use `var` for a global that can be assigned, because `let` and `const`
+are not properties of `globalThis`.
+
+## `process.env` and `Bun.env`
+
+Where does `process.env` come from? From `@types/node`, which `@types/bun` pulls in. Its type has an index
+signature: every key is `string | undefined`, so a typo like `process.env.RELAY_PROT` compiles. Bun's types make
+`ProcessEnv` extend `Bun.Env`, an interface made to be extended, and `Bun.env` uses the same one. Extending
+either, from a script file, adds your keys to both:
+
+```ts title="globals.d.ts"
+declare namespace NodeJS {
+  interface ProcessEnv {
+    RELAY_LOG?: "debug" | "info" | "warn" | "error"
+  }
+}
+```
+
+After this, `process.env.RELAY_LOG` has the union type in every file of the program.
+
+Be honest about what this does. The declaration gives you autocomplete and a precise type, but nothing
+validates the value at runtime: `RELAY_LOG=verbose` is still a string. Keep the loader from
+[M1](/m1/unknown/) that checks it, and treat the declaration as the promise that the loader makes.
+
+## Where the built-in names come from
+
+Three settings decide what is in scope before any file of yours is read.
+
+- **`lib`** selects the language and platform declarations that ship with `tsc`: `es2023`, `dom`, `webworker`.
+  Without `lib`, `target` picks a default that includes `dom`, so `document` type-checks in a server project.
+  Set `lib` to `["esnext"]` and `document` becomes an error, which is what you want for Relay.
+- **`types`** lists packages from `node_modules/@types` (or `typeRoots`) whose globals are loaded. In this
+  course's `tsc` (TypeScript 7) the default is an empty list: with no `types` setting, `Bun` and `process` are
+  "not found". Relay's tsconfig says `"types": ["bun"]`, which loads `@types/bun`, and that loads `bun-types`.
+- **`typeRoots`** changes the folders searched for `types`, from `node_modules/@types` to wherever you put them.
+
+You can see each source by turning one off. The probe is a file that uses `Bun`, `process`, `fetch` and `document`:
+
+```sh
+tsc --noEmit --types bun                 # all four resolve (the default lib includes dom)
+tsc --noEmit --types bun --lib es2023    # only `document` fails: Cannot find name 'document'
+tsc --noEmit --types node                # `Bun` fails: Cannot find name 'Bun'
+tsc --noEmit --lib es2023 --types ""     # all four fail
+```
+
+`fetch` resolves in the first three cases, from different places: the DOM lib in the first, `bun-types` in the
+second, `@types/node` in the third. So a global can have more than one source, and removing one setting does not
+always remove the name.
+
+To put your own globals in a package that other projects share, make a folder
+`types/relay-env/index.d.ts`, set `"typeRoots": ["./types", "./node_modules/@types"]`, and add
+`"relay-env"` to `types`. A file can also pull in a package locally with `/// <reference types="bun" />`. It is
+the old way of doing what `types` does, and you still see it at the top of generated `.d.ts` files.
+
+<Aside type="caution" title="Globals are shared by everyone">
+Every global declaration in the program applies to every file. Two files that declare
+`var relayServer` with different types are a conflict, and `skipLibCheck` would hide it in `.d.ts` files, along with real
+problems. Keep globals for things the platform
+really provides, and prefix them so they can't collide.
+</Aside>
+
+## Exercise
+
+Copy these files into the Relay project from [lesson 1 of M1](/m1/tooling/), in one folder such as
+`src/declarations/ambient/`. Rename `globals.starter.d.ts` to `globals.d.ts` and `main.starter.ts` to `main.ts`.
+Fill in `globals.d.ts` so that the project type-checks, then run `bun test` in that folder. The test runs `tsc`
+on `globals.d.ts`, `main.ts` and `misuse.ts` and expects no errors.
+
+<Code code={globals} lang="ts" title="globals.d.ts" />
+<Code code={main} lang="ts" title="main.ts" />
+<Code code={misuse} lang="ts" title="misuse.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+`misuse.ts` has four lines that must stay errors. If you declare `__RELAY_VERSION__` with `var`, or give
+`RELAY_LOG` the type `string`, one of the `@ts-expect-error` lines stops being an error, and `tsc` reports it.
+
+## Recap
+
+- `declare` adds a name to the type world and emits nothing. It is a promise about the runtime.
+- A `.d.ts` with a top-level `import` or `export` is a module, and its declarations are not global. Use `declare global` there.
+- Extend `NodeJS.ProcessEnv` or `Bun.Env` to type your environment keys, and still validate the values.
+- `lib` picks the platform declarations, `types` picks the `@types` packages (empty by default in TypeScript 7), `typeRoots` picks where to look.
+- Keep globals few, prefixed, and in one file.
+
+## Further reading
+
+- [TypeScript handbook: Modules reference, ambient modules](https://www.typescriptlang.org/docs/handbook/modules/reference.html#ambient-modules): declare module, pattern modules, and when it becomes an augmentation.
+- [TSConfig reference: types](https://www.typescriptlang.org/tsconfig/#types): which @types packages add globals.
+- [TypeScript handbook: Declaration Files, by example](https://www.typescriptlang.org/docs/handbook/declaration-files/by-example.html): declare for functions, variables and namespaces.
+
+<ModuleProgress module="declarations" title="D · Declarations & packaging" current="declarations/ambient" />

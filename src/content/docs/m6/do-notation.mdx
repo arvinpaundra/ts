@@ -1,0 +1,181 @@
+---
+title: "Do-notation with generators"
+description: "Write Relay's four-step intake as straight-line code: yield* unwraps a Result, and the first failure ends the block."
+sidebar:
+  label: "6 · Do-notation with generators"
+  order: 6
+---
+import { Aside } from "@astrojs/starlight/components"
+import Playground from "../../../components/Playground.astro"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/m6-06-do-notation/main.starter.ts?raw"
+import tests from "../../../exercises/m6-06-do-notation/main.test.ts?raw"
+
+Relay's intake has four steps, and each can fail: parse the body, find the route for the source,
+check the payload size, build the job. [Last lesson](/m6/option-result/) gave you `flatMap` to
+chain them. It works, but look at what happens when a later step needs a value from an earlier
+one.
+
+## Why flatMap chains nest
+
+The job needs `parsed`, `queue` and `payload`, from three different steps. A callback can only see
+the names in scope, so every step has to nest inside the previous callback:
+
+```ts
+type Result<A, E> =
+  | { readonly ok: true; readonly value: A }
+  | { readonly ok: false; readonly error: E }
+declare const flatMap: <A, B, F>(f: (a: A) => Result<B, F>) => <E>(r: Result<A, E>) => Result<B, E | F>
+declare const ok: <A>(a: A) => Result<A, never>
+
+declare function parse(body: string): Result<{ readonly kind: string; readonly payload: string }, "ParseError">
+declare function findRoute(source: string): Result<string, "NoRoute">
+declare function checkSize(payload: string): Result<string, "TooLarge">
+
+const intake = (source: string, body: string) =>
+  flatMap((parsed: { readonly kind: string; readonly payload: string }) =>
+    flatMap((queue: string) =>
+      flatMap((payload: string) => ok({ queue, kind: parsed.kind, payload }))(checkSize(parsed.payload)),
+    )(findRoute(source)),
+  )(parse(body))
+```
+
+Each step adds an indent and a closing parenthesis at the end, far from where it opened. Adding a
+fifth step means editing the innermost line and the end of the chain. The shape of the code no
+longer matches the shape of the steps, which are just "do this, then this".
+
+## yield* as a bind
+
+[Generators](/m3/generators/) can pause. A generator function can `yield*` to another generator and
+receive its return value. Use that to write each step as one line:
+
+```ts
+type Err<E> = { readonly ok: false; readonly error: E }
+type Result<A, E> = { readonly ok: true; readonly value: A } | Err<E>
+
+function* unwrap<A, E>(r: Result<A, E>): Generator<Err<E>, A, unknown> {
+  if (r.ok) return r.value
+  yield r
+  throw new Error("unreachable: gen never resumes a failed block")
+}
+```
+
+`unwrap` returns the value of a successful `Result`, so `const x = yield* unwrap(r)` reads like
+"x is the success of r". For a failed one it yields the failure and stops. Its type says the same:
+it can yield an `Err<E>`, and it returns an `A`.
+
+The `throw` after the yield satisfies the return type. It is never reached, because the runner
+below never resumes a block that yielded.
+
+## The gen runner
+
+`gen` takes a generator function and runs it once:
+
+```ts
+type Err<E> = { readonly ok: false; readonly error: E }
+type Result<A, E> = { readonly ok: true; readonly value: A } | Err<E>
+type ErrorOf<Y> = Y extends Err<infer E> ? E : never
+declare const ok: <A>(a: A) => Result<A, never>
+
+export function gen<Y extends Err<unknown>, A>(body: () => Generator<Y, A, unknown>): Result<A, ErrorOf<Y>>
+export function gen(body: () => Generator<Err<unknown>, unknown, unknown>): Result<unknown, unknown> {
+  const it = body()
+  const step = it.next()
+  if (step.done) return ok(step.value)
+  it.return(undefined) // run finally blocks in the abandoned block
+  return step.value
+}
+```
+
+Successful `unwrap`s never yield, so the first `next()` runs the block until it returns, or
+until the first failure yields. That is the early return. `step.value` is then the failed `Result`
+itself, and the rest of the block never runs. Calling `it.return` makes any `finally` blocks run, so
+cleanup is not skipped.
+
+The two signatures are the overload trick from M4: callers see the precise first one, and the second
+is loose enough to implement without a cast.
+
+## The block
+
+Now the intake reads in the order it runs:
+
+```ts
+type Err<E> = { readonly ok: false; readonly error: E }
+type Result<A, E> = { readonly ok: true; readonly value: A } | Err<E>
+type ErrorOf<Y> = Y extends Err<infer E> ? E : never
+declare function unwrap<A, E>(r: Result<A, E>): Generator<Err<E>, A, unknown>
+declare function gen<Y extends Err<unknown>, A>(body: () => Generator<Y, A, unknown>): Result<A, ErrorOf<Y>>
+
+declare function parse(body: string): Result<{ readonly kind: string; readonly payload: string }, "ParseError">
+declare function findRoute(source: string): Result<string, "NoRoute">
+declare function checkSize(payload: string): Result<string, "TooLarge">
+
+const intake = (source: string, body: string) =>
+  gen(function* () {
+    const parsed = yield* unwrap(parse(body))
+    const queue = yield* unwrap(findRoute(source))
+    const payload = yield* unwrap(checkSize(parsed.payload))
+    return { queue, kind: parsed.kind, payload }
+  })
+```
+
+`parsed`, `queue` and `payload` are all in scope at the end, and there is one line per step. If
+`findRoute` fails, `checkSize` never runs, which is the same behavior as the `flatMap` chain.
+
+## The error type is inferred
+
+You never write the error type of `intake`. TypeScript infers the type of everything the block
+yields, which is the union of every `Err<E>` from every `unwrap`. `ErrorOf` pulls the `E` out of
+each member:
+
+```ts
+type Err<E> = { readonly ok: false; readonly error: E }
+type Result<A, E> = { readonly ok: true; readonly value: A } | Err<E>
+type ErrorOf<Y> = Y extends Err<infer E> ? E : never
+declare function unwrap<A, E>(r: Result<A, E>): Generator<Err<E>, A, unknown>
+declare function gen<Y extends Err<unknown>, A>(body: () => Generator<Y, A, unknown>): Result<A, ErrorOf<Y>>
+declare const a: Result<number, "A">
+declare const b: Result<string, "B">
+
+const both = gen(function* () {
+  const x = yield* unwrap(a)
+  const y = yield* unwrap(b)
+  return { x, y }
+})
+// Result<{ x: number; y: string }, "A" | "B">
+```
+
+`ErrorOf<Y>` is a [conditional type](/m4/conditional/) that distributes over the union, so
+`Err<"A"> | Err<"B">` becomes `"A" | "B"`. Add a step that can fail with `"C"` and the result type
+grows to include `"C"`. Nothing else in the block changes.
+
+<Aside type="caution" title="When not to use this">
+A block like this makes sense when later steps use earlier values. For two independent steps,
+`flatMap` is shorter. Generators also cost a little at runtime, and the style looks unusual to a
+reader who has not seen it. In a hot loop, or in a team that does not know the idiom, plain `if
+(!r.ok) return r` after each step is a fine and obvious alternative.
+</Aside>
+
+## Exercise
+
+Implement `unwrap`, `gen` and `handle`. The `flatMap` version (`handleWithFlatMap`) is given, and your
+`handle` must behave the same, including which error wins when several steps would fail.
+
+<Playground id="m6-06-do-notation" title="Exercise · Relay intake as a gen block" file="src/intake.ts" code={starter} tests={tests} />
+
+## Recap
+
+- `flatMap` chains nest because a later step can only see names from enclosing callbacks.
+- `yield*` on `unwrap(result)` gives the success value, or yields the failure and stops the block.
+- `gen` calls `next()` once: a return means `ok`, a yield means the first failure, and the rest of
+  the block is skipped.
+- The error type is the union of every yielded `Err<E>`, inferred through `ErrorOf`.
+- The generator never resumes after a failure, so the runner needs no cast: the overload keeps the
+  precise type for callers.
+
+## Further reading
+
+- [Iterators and generators](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide/Iterators_and_generators): generator functions and `yield`.
+- [Generator.prototype.return()](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Generator/return): early exit and `finally` blocks.
+
+<ModuleProgress module="m6" title="M6 · Functional programming" current="m6/do-notation" />

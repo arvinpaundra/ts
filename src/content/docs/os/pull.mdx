@@ -1,0 +1,241 @@
+---
+title: "tsbox pull: an OCI registry over HTTP"
+description: "Download an image the way podman does: token auth, manifest lists, platform choice, and digest verification before anything touches disk."
+sidebar:
+  label: "3 · tsbox pull: an OCI registry over HTTP"
+  order: 3
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-03-pull/main.starter.ts?raw"
+import fixtures from "../../../exercises/os-03-pull/fixtures.ts?raw"
+import tests from "../../../exercises/os-03-pull/main.test.ts?raw"
+
+`tsbox run alpine:3.20` needs the files of that image on disk first. An image is not one download: it is a few
+small JSON documents and some compressed tarballs (layers), all served by a registry over plain HTTPS. The first
+version of `tsbox pull` trusted every byte. A mirror served a tampered layer and nothing noticed, and a digest string
+`sha256:../../etc/x` from a hostile manifest was joined into a file path.
+
+This lesson builds the parts of the pull that are pure functions of bytes and JSON, and a `pull` that takes its `fetch`
+and its blob store as arguments, so every test runs against recorded fixtures with no network.
+
+## The protocol in five requests
+
+The OCI distribution protocol is small. Pulling `library/alpine:3.20` from a registry goes like this:
+
+```sh
+GET /v2/library/alpine/manifests/3.20          # 401 + WWW-Authenticate header
+GET <realm>?service=...&scope=...              # the token endpoint: {"token": "..."}
+GET /v2/library/alpine/manifests/3.20          # again, with Authorization: Bearer <token>
+GET /v2/library/alpine/manifests/sha256:<arm64 manifest digest>
+GET /v2/library/alpine/blobs/sha256:<layer digest>     # once per config and layer
+```
+
+Public images still need a token: the registry just hands one out to anyone. The 401 tells the client where.
+
+## The Bearer challenge
+
+The 401 response carries a header like this one:
+
+```sh
+www-authenticate: Bearer realm="https://auth.registry.test/token",service="registry.test",scope="repository:library/alpine:pull"
+```
+
+`realm` is where to ask for a token, and `service` and `scope` are query parameters for that request. The header is
+text from the network, so parse it defensively: a `Basic` challenge is an error, and a header with no `realm`
+is an error, not a request to `undefined`.
+
+```ts
+interface Challenge {
+  readonly realm: string
+  readonly service: string | undefined
+  readonly scope: string | undefined
+}
+
+function parseChallenge(header: string): Challenge | undefined {
+  const match = /^Bearer\s+(.*)$/i.exec(header.trim())
+  if (match === null) return undefined
+  const params = new Map<string, string>()
+  for (const [, key, value] of (match[1] ?? "").matchAll(/(\w+)="([^"]*)"/g)) {
+    if (key !== undefined && value !== undefined) params.set(key, value)
+  }
+  const realm = params.get("realm")
+  return realm === undefined ? undefined : { realm, service: params.get("service"), scope: params.get("scope") }
+}
+```
+
+Splitting on `,` would break a scope like `repository:x:pull,push`: quoted values may contain commas. That is why the
+pattern matches `key="value"` pairs instead. The exercise returns a `Result` with a message instead of `undefined`
+([errors as values](/m2/errors/)).
+
+## Index or image: the media type decides
+
+A tag points at one of two shapes, and the `mediaType` field says which:
+
+- An **image index** (OCI) or **manifest list** (Docker): a list of platform entries, each with a digest of the
+  manifest for that platform. `alpine:3.20` is one of these, so one tag works on amd64 and arm64.
+- An **image manifest**: a `config` descriptor and a list of `layers`, each `{ mediaType, digest, size }`.
+
+Both exist in an OCI and a Docker flavor, four media types in all, so the decoder accepts four. Model the result as a
+union you can narrow on ([discriminated unions](/m2/discriminated-unions/)):
+
+```ts
+interface Descriptor {
+  readonly mediaType: string
+  readonly digest: string
+  readonly size: number
+}
+interface Platform {
+  readonly os: string
+  readonly architecture: string
+  readonly variant?: string
+}
+type Manifest =
+  | { readonly _tag: "Index"; readonly manifests: readonly (Descriptor & { readonly platform: Platform })[] }
+  | { readonly _tag: "Image"; readonly config: Descriptor; readonly layers: readonly Descriptor[] }
+
+declare const manifest: Manifest
+
+if (manifest._tag === "Index") {
+  console.log(manifest.manifests.length) // only an index has platform entries
+} else {
+  console.log(manifest.layers.length) // only an image has layers
+}
+```
+
+The JSON arrives as `unknown`. There is no schema library: decode it by hand, field by field, as in
+[parsing](/m2/parsing/) and [validation at the trust boundary](/networking/boundary/), and report the path of the
+first bad field, for example `manifest.layers[1].digest: expected sha256 digest`. A registry is a network peer;
+its documents are as untrusted as a webhook body.
+
+Real indexes contain entries you must skip. Recent Docker images list "attestation" manifests with platform
+`unknown/unknown`. Picking a platform by exact `os` and `architecture` skips them without any special case. Ignore
+`variant` for arm64 (`v8` is the only one that exists in practice).
+
+## Digests: trust the hash, not the server
+
+Everything in a registry is addressed by its digest: `sha256:` and 64 hex characters of the SHA-256 of the exact
+bytes. That gives a rule that makes mirrors and caches safe: **fetch by digest, hash what you got, compare, and only
+then use it.**
+
+```ts
+function digestOf(bytes: Uint8Array): string {
+  return `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`
+}
+
+// The web-standard version (async, no Bun API):
+async function digestOfWeb(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", bytes)
+  return `sha256:${new Uint8Array(hash).toHex()}`
+}
+```
+
+A tag (`3.20`) is a mutable name: you cannot verify the bytes you get for a tag. But the index you got lists the digest of
+each platform manifest, and each manifest lists the digest of each layer, so everything after the first request
+is verified, as a chain. A pull that checks the layers but forgets the platform manifest has an unverified link,
+and the tests include exactly that case.
+
+Hash *before* writing. A file that was written and then found wrong still has to be deleted, and a crash in between
+leaves a poisoned cache.
+
+## The content-addressed store
+
+Blobs are stored under their own digest: `<root>/blobs/sha256/<hex>`. Two images that share a base layer share one
+file, and "do I have this layer?" is a `stat`. This is the layout the OCI image layout specification uses.
+
+The digest is data from a manifest, and it becomes part of a path. Validate it with the same strict pattern before
+joining it (`/^sha256:[0-9a-f]{64}$/`). `sha256:../../../etc/cron.d/x` must be an error, not a path:
+
+```ts
+const DIGEST = /^sha256:[0-9a-f]{64}$/
+
+function blobPath(root: string, digest: string): string | undefined {
+  return DIGEST.test(digest) ? `${root}/blobs/sha256/${digest.slice("sha256:".length)}` : undefined
+}
+```
+
+## `pull` with injected I/O
+
+`pull` needs two capabilities: an HTTP client and a place to put blobs. Both are arguments
+([ports](/m5/dependencies/)). The fetch type is just the part of `fetch` you use, so a function that returns
+`new Response(...)` satisfies it, and so does the real one:
+
+```ts
+type FetchFn = (url: string, init?: { headers?: Record<string, string> }) => Promise<Response>
+
+interface BlobStore {
+  has(digest: string): Promise<boolean>
+  put(digest: string, bytes: Uint8Array): Promise<void>
+}
+
+const real: FetchFn = fetch // the global fetch is assignable: it accepts more than FetchFn asks for
+```
+
+The flow inside is the five requests above, with one rule per step: keep the token after the first 401 and reuse it for
+every later request; choose the platform from an index and fetch that manifest by digest; skip blobs the store already
+has; verify each blob before `put`; turn every failure into a value (`Auth`, `Http`, `Decode`, `Platform`, `Digest`) and
+return it. Nothing throws on bad input from the network.
+
+`fixtures.ts` is a fake registry that answers the same URLs, including the 401 and the token endpoint, and can corrupt
+one blob on request.
+
+## Run it for real
+
+The tests never touch a network. To pull a real image, call your `pull` with the global `fetch` and a store backed by
+files. This works on macOS and Linux (it needs network access and downloads about 3 MB). Docker Hub's registry host is
+`registry-1.docker.io`:
+
+```js
+import { mkdirSync } from "node:fs"
+import { blobPath, pull } from "./main.ts"
+
+const root = `${process.env.HOME}/.local/share/tsbox`
+const store = {
+  has: async (digest) => {
+    const path = blobPath(root, digest)
+    return path.ok && (await Bun.file(path.value).exists())
+  },
+  put: async (digest, bytes) => {
+    const path = blobPath(root, digest)
+    if (!path.ok) throw new Error(path.error)
+    mkdirSync(`${root}/blobs/sha256`, { recursive: true })
+    await Bun.write(path.value, bytes)
+  },
+}
+const ref = { registry: "registry-1.docker.io", repository: "library/alpine", tag: "3.20" }
+console.log(await pull({ fetch, store }, ref, { os: "linux", architecture: "arm64" }))
+```
+
+Run it twice: the second time every blob is in `cached`. Pick `arm64` or `amd64` to match the Linux VM you will use in
+lesson 4: the platform is the *container's*, not your Mac's, because the VM runs Linux on your CPU.
+
+## Exercise
+
+Local, because it is a few files. Copy `fixtures.ts` unchanged, `main.starter.ts` as `main.ts`, and the tests, into the
+Relay project from [tooling](/m1/tooling/). Run `bun test`. The starter has the types and stubs that throw.
+
+Write `parseChallenge`, `decodeManifest`, `pickPlatform`, `digestOf`, `verifyDigest`, `blobPath` and `pull`. The tests
+cover both manifest flavors, error paths, an attestation entry, the exact request order (anonymous, token, authorized
+retry, then authorized only), a cache hit, a tampered layer that must not reach the store, and a tampered platform
+manifest.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={fixtures} lang="ts" title="fixtures.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Pulling is five kinds of request: manifest, 401 challenge, token, platform manifest, blobs.
+- Parse `WWW-Authenticate` by `key="value"` pairs. Basic or no realm is an error.
+- `mediaType` tells an index from an image. Decode from `unknown`, report the bad field's path.
+- Fetch by digest, hash, compare, then store. A tag cannot be verified, everything under it can.
+- A digest that becomes a path must match `sha256:<64 hex>` first.
+- Inject `fetch` and the store: the same `pull` runs on fixtures and on the real registry.
+
+## Further reading
+
+- [OCI Distribution Specification](https://github.com/opencontainers/distribution-spec/blob/main/spec.md): the registry HTTP API.
+- [OCI Content Descriptors](https://github.com/opencontainers/image-spec/blob/main/descriptor.md): digest, size and media type.
+- [OCI Image Layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md): the `blobs/<alg>/<hex>` directory layout.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/pull" />

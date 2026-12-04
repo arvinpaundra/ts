@@ -1,0 +1,31 @@
+{
+  "name": "ts-effect-course-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "tsc --noEmit -p . && tsc -p src/exercises && bun scripts/check-snippets.ts m1 m2 m3 m4 m5 m6 deep testing declarations concurrency networking os && bun scripts/check-exercises.ts && bun test",
+    "deploy": "astro build && wrangler deploy"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "fast-check": "^4.11.0",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.171.0"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.2",
+    "@fontsource-variable/inter": "^5.3.0",
+    "@fontsource-variable/jetbrains-mono": "^5.3.0",
+    "astro": "^7.4.14",
+    "effect": "4.2.0",
+    "monaco-editor": "0.58.0"
+  },
+  "imports": {
+    "#domain/*": "./src/ui/domain/*.ts",
+    "#queries/*": "./src/ui/queries/*.ts",
+    "#components/*": "./src/ui/components/*.ts"
+  }
+}

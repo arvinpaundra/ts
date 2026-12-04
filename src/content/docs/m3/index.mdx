@@ -1,0 +1,26 @@
+---
+title: "M3 · Generics & composition"
+description: "Reusable, type-preserving machinery for a service that calls flaky dependencies."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay calls flaky services. You write typed retry and timeout helpers, a typed event emitter and a typed `pipe`: the generic machinery that M6 builds a whole programming style on.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Generic functions, constraints and defaults: a reusable `Result<A, E>`](/m3/generics/) |
+| 2 | [Inference from arguments and `const` type parameters](/m3/inference/) |
+| 3 | [`keyof` and indexed access types](/m3/keyof/) |
+| 4 | [Generic classes: a typed event emitter](/m3/generic-classes/) |
+| 5 | [Higher-order functions that keep their signatures](/m3/higher-order/) |
+| 6 | [A typed `pipe` and `flow`](/m3/pipe/) |
+| 7 | [Promises and `async`: typed timeout and retry](/m3/async/) |
+| 8 | [Iterators, generators and lazy pagination](/m3/generators/) |
+| 9 | [Variance and `in`/`out` annotations](/m3/variance/) |
+| 10 | [Capstone: a resilient client for a flaky service](/m3/capstone/) |

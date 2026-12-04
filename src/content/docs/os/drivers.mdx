@@ -1,0 +1,220 @@
+---
+title: "Two isolation drivers behind one interface"
+description: "Run tsbox containers with real Linux namespaces or, honestly, as plain processes on macOS: one Driver port, capabilities in the type, and a contract test both must pass."
+sidebar:
+  label: "8 · Two isolation drivers behind one interface"
+  order: 8
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-08-drivers/main.starter.ts?raw"
+import driver from "../../../exercises/os-08-drivers/driver.ts?raw"
+import processDriver from "../../../exercises/os-08-drivers/process.ts?raw"
+import tests from "../../../exercises/os-08-drivers/main.test.ts?raw"
+
+Relay's job runner had a `if (process.platform === "linux")` in nine places. Each one chose between "run the job in a
+sandbox" and "run it directly". Over a year the two branches drifted: the sandbox path got timeouts and the direct
+path did not, and a bug fix landed in one and not the other. Nobody could say what a job *did* on a developer's laptop
+compared with production.
+
+tsbox has the same fork, and a worse one, because the two sides really are different. Lessons 4 and 5 build isolation
+with namespaces and cgroups, which exist only on Linux. On macOS there is nothing to call. The solution is to put
+the fork in one place, behind one interface, and to make the difference visible instead of hiding it.
+
+## A Driver port
+
+A driver is the thing that turns a `ContainerSpec` into a running container and back. The interface is the one the
+rest of tsbox (the CLI, the monitor) sees, and it is small:
+
+```ts
+type ContainerState =
+  | { readonly _tag: "Created" }
+  | { readonly _tag: "Running"; readonly pid: number; readonly startedAt: number }
+  | { readonly _tag: "Exited"; readonly code: number; readonly finishedAt: number }
+
+type DriverError =
+  | { readonly _tag: "NotFound"; readonly id: string }
+  | { readonly _tag: "AlreadyExists"; readonly id: string }
+  | { readonly _tag: "InvalidState"; readonly id: string; readonly state: ContainerState["_tag"] }
+
+type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E }
+
+interface Driver {
+  readonly name: string
+  create(id: string): Promise<Result<void, DriverError>>
+  start(id: string): Promise<Result<ContainerState, DriverError>>
+  stop(id: string, graceMs: number): Promise<Result<ContainerState, DriverError>>
+  inspect(id: string): Promise<Result<ContainerState, DriverError>>
+}
+```
+
+This is a port in the sense of [dependencies as types](/m5/dependencies/). Everything that can go wrong is in the
+return type as a tagged error ([errors as values](/m2/errors/)), so a caller handles "no such container" and
+"already running" without a `try`. Two real implementations sit behind it:
+
+- the **namespace driver** (Linux): the `RunPlan` of lesson 4, the cgroup writes of lesson 5, a monitor from lesson 6.
+  The container sees its own filesystem, process tree and hostname, and the limits hold.
+- the **process driver** (any POSIX system, including macOS): `Bun.spawn` of the command as an ordinary child. The
+  "container" is a process. It sees the host's files, processes and network, and nothing enforces a limit.
+
+The second one is useful: it lets you develop and test tsbox on a Mac, and run a program under the same lifecycle
+(created, running, exited, stopped with a grace period, as in [signals](/os/signals/)). It is also a lie if tsbox lets
+you believe it isolates anything. So the difference is made explicit.
+
+## Capabilities in the type
+
+Each driver carries a `capabilities` value, and the value is a *literal type*:
+
+```ts
+interface Capabilities {
+  readonly isolation: "namespaces" | "none"
+  readonly enforcesLimits: boolean
+}
+
+interface Driver<C extends Capabilities = Capabilities> {
+  readonly name: string
+  readonly capabilities: C
+}
+
+type EnforcingCaps = { readonly isolation: "namespaces"; readonly enforcesLimits: true }
+
+const processCaps = { isolation: "none", enforcesLimits: false } as const satisfies Capabilities
+
+declare const processDriver: Driver<typeof processCaps>
+
+function createLimited(driver: Driver<EnforcingCaps>, memoryBytes: number): string {
+  return `${driver.name} limited to ${memoryBytes} bytes`
+}
+
+// @ts-expect-error: the process driver cannot enforce limits
+createLimited(processDriver, 256 * 1024 * 1024)
+```
+
+`as const` keeps `"none"` and `false` as literals. `satisfies` still checks them against `Capabilities`, so a typo is
+an error, without widening them to `string` and `boolean`. A function that must not run on a driver without
+isolation asks for `Driver<EnforcingCaps>`, and passing the process driver is a compile error. This is the same idea
+as the state-typed APIs of M2: an operation that only makes sense in some situations is unavailable in the others.
+
+Most decisions still happen at runtime, because the driver is chosen when tsbox starts. That is why capabilities are
+also plain data. `isolationNotice(caps)` returns a warning to print when `isolation` is `"none"`, and
+`checkSupported(caps, spec)` refuses a spec with `--memory` when the driver cannot enforce it. tsbox's first draft
+accepted `--memory 256m` on macOS and ran with no limit: refusing is the honest behaviour, and the
+error says which limits were not enforced.
+
+## Choosing at startup
+
+Which driver to use depends on facts about the host: the platform, whether user namespaces are allowed and whether the
+unified cgroup tree is mounted. Reading them is I/O (`process.platform`, files under `/proc` and `/sys`). Deciding
+from them is a pure function:
+
+```ts
+interface HostInfo {
+  readonly platform: string
+  readonly userNamespaces: boolean
+  readonly cgroupV2: boolean
+}
+
+function detectDriver(host: HostInfo): { driver: "namespace" | "process"; reason: string } {
+  if (host.platform !== "linux") return { driver: "process", reason: `${host.platform} has no namespaces` }
+  if (!host.userNamespaces) return { driver: "process", reason: "user namespaces are disabled" }
+  if (!host.cgroupV2) return { driver: "process", reason: "cgroup v2 is not mounted" }
+  return { driver: "namespace", reason: "linux with user namespaces and cgroup v2" }
+}
+
+console.log(detectDriver({ platform: process.platform, userNamespaces: false, cgroupV2: false }))
+```
+
+Checking `platform === "linux"` alone is the bug from the exercise's story: plenty of Linux machines (some CI
+runners, hardened distributions, containers without the right permissions) forbid unprivileged user namespaces. A
+`reason` string that explains the choice costs nothing and turns "why is tsbox not isolating?" into one line of
+`tsbox info`.
+
+## One contract, run against both
+
+How do you keep two drivers behaving the same? The same way as in [fakes and contract tests](/testing/fakes/): write the
+rules once, as a function that takes any driver, and run it against every implementation. The contract states what
+the `Driver` interface promises:
+
+```ts
+type DriverError = { readonly _tag: "NotFound"; readonly id: string }
+type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E }
+
+interface Driver {
+  inspect(id: string): Promise<Result<{ readonly _tag: string }, DriverError>>
+}
+
+async function checkUnknownId(driver: Driver): Promise<void> {
+  const ghost = await driver.inspect("ghost")
+  if (ghost.ok || ghost.error._tag !== "NotFound") throw new Error("contract: inspect of an unknown id is NotFound")
+}
+```
+
+The exercise's contract is longer: unknown ids, `create` twice, the legal and illegal state transitions, `start`
+returning a pid and the clock time, `stop` returning `Exited` with code 143 (`128 + SIGTERM`) only after the process
+is really gone, `inspect` agreeing with what `start` and `stop` returned, and stopping twice changing nothing. It uses
+an injected clock, so `startedAt` and `finishedAt` are exact. It throws a plain `Error` on a broken rule, so any test
+runner can call it.
+
+A contract is only worth something if it can fail. The test file also runs it against six deliberately broken
+drivers, each the process driver with one method made too forgiving (a duplicate `create` accepted, `stop` of an
+unknown id succeeding, `inspect` still reporting `Running` after a stop, `stop` returning before the process is gone,
+and so on). The contract must reject every one of them. That is what stops you from writing a contract that passes
+everything.
+
+The process driver is real: it spawns, waits, sends `SIGTERM`, waits `graceMs` and escalates to `SIGKILL`, and the
+tests start an actual `sleep`. A fake namespace driver is in memory, and passing the same contract is what justifies
+using it in tests of code that needs "a Linux driver" on a Mac.
+
+<Aside type="caution" title="Linux only: the real namespace driver">
+The real namespace driver is not in this exercise, because nothing in it could run on macOS. It is lesson 4's plan
+and argv, lesson 5's cgroup writes and lesson 6's monitor, put together. Run the contract against it inside
+`podman machine ssh` with the commands below.
+</Aside>
+
+## Run it for real
+
+Inside the Linux VM, check what `detectDriver` would see, and run the process-driver tests there too (they pass on
+Linux as well, which is the point of a contract):
+
+```sh
+podman machine ssh
+cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo "no such knob: user namespaces are on by default"
+cat /proc/sys/user/max_user_namespaces
+stat -fc %T /sys/fs/cgroup
+```
+
+`max_user_namespaces` above 0 means user namespaces are enabled (a distro can still restrict them with a security module), and `cgroup2fs` from `stat` means the unified
+cgroup tree is mounted. With both, `detectDriver` picks `namespace`. On macOS `process.platform` is `"darwin"` and it
+picks `process`, which is why your tests there run against the process driver and the fake.
+
+## Exercise
+
+Local, because the process driver spawns real programs. Copy `driver.ts` and `process.ts` unchanged, copy
+`main.starter.ts` as `main.ts`, add the test file, and run `bun test`. The tests use `sleep` and `sh`, which exist on
+macOS and Linux.
+
+You write the pure decisions (`detectDriver`, `isolationNotice`, `checkSupported`), the in-memory `makeFakeDriver`,
+and `runDriverContract`. The starter's `detectDriver` only looks at the platform, it prints no notice and refuses no
+limits, its fake driver answers `NotFound` to everything, and its contract checks nothing, so every broken driver
+slips through. The tests run your contract on the process driver and on your fake, and your contract must fail all
+six broken drivers. The last tests spawn real processes: a natural exit with a recorded code, a failed spawn that
+leaves the container `Created`, and a child that ignores `SIGTERM` and has to be killed after the grace period.
+
+<Code code={driver} lang="ts" title="driver.ts" />
+<Code code={processDriver} lang="ts" title="process.ts" />
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Put the Linux/macOS fork in one place: a `Driver` port with `create`, `start`, `stop` and `inspect`, whose errors are values.
+- Be honest about what a driver cannot do. Capabilities are literal types, so the compiler refuses a limit-needing call on the process driver, and plain data, so the CLI can print a warning or refuse a flag.
+- Choose the driver with a pure function of facts about the host, and keep its `reason`.
+- Write the rules once as a contract, run it against every driver and every fake, and check that the contract itself fails broken drivers.
+- The process driver works anywhere and isolates nothing. It is for developing and testing tsbox, not for running untrusted code.
+
+## Further reading
+
+- [user_namespaces(7)](https://man7.org/linux/man-pages/man7/user_namespaces.7.html): what user namespaces allow and how they can be limited.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/drivers" />

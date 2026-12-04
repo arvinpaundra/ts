@@ -1,0 +1,23 @@
+---
+title: "T · Testing"
+description: "Every Relay module ships with tests: the retry policy, the state machine, the payload parser."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Every Relay module ships with tests: the retry policy, the state machine, the payload parser. Tests are types too.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [`bun test`: structure, mocks and spies](/testing/bun-test/) |
+| 2 | [Type tests: `Equal`, `Expect` and `@ts-expect-error`](/testing/type-tests/) |
+| 3 | [Property-based tests with fast-check](/testing/properties/) |
+| 4 | [Fakes over monkey-patching, and contract tests](/testing/fakes/) |
+| 5 | [Testing time and retries](/testing/time/) |
+
+Some exercises run in the browser; others need real Bun or real files and run in your own project with `bun test`. Each lesson says which.

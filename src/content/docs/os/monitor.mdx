@@ -1,0 +1,223 @@
+---
+title: "The per-container monitor and its Unix socket"
+description: "Why tsbox starts one small monitor process per container instead of a daemon, and how it tracks state, logs output and answers on a Unix socket."
+sidebar:
+  label: "6 · The per-container monitor and its Unix socket"
+  order: 6
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-06-monitor/main.starter.ts?raw"
+import monitor from "../../../exercises/os-06-monitor/monitor.ts?raw"
+import tests from "../../../exercises/os-06-monitor/main.test.ts?raw"
+
+Relay's first job runner was one long-lived process that spawned every job. It was a single point of failure: a
+deploy restarted it, and every job in flight died with it. Worse, only that process knew which jobs were running, so
+after a restart nobody could say what had been lost. A container tool has the same shape of problem. If `tsbox run`
+starts a container and then exits (it must, it is a CLI), who waits for the container, collects its exit code and
+keeps its log?
+
+The usual answers are a daemon (Docker) or a small helper process per container (podman's `conmon`). tsbox follows
+podman: no daemon, and one monitor per container.
+
+## A monitor instead of a daemon
+
+A daemon is one process for all containers. It needs root or a service manager, it must be upgraded without losing
+state, and when it crashes everything on the machine is affected. A monitor is one process for one container, and
+that gives it a short list of jobs:
+
+- start the container process and own its stdio;
+- record state changes: `Created`, `Running`, `Exited`;
+- write the container's output to a log file;
+- listen on a Unix socket, so other tsbox commands can ask about this one container.
+
+`tsbox run` starts the monitor and exits. The monitor keeps running, because it was started in its own session. The
+CLI is a short-lived client, and the monitor is the only process that knows the truth about its container.
+
+```ts
+const monitor = Bun.spawn([process.execPath, "monitor.ts", "--id", "web"], {
+  detached: true,
+  stdin: "ignore",
+  stdout: "ignore",
+  stderr: "ignore",
+})
+
+monitor.unref()
+console.log(`monitor started, pid ${monitor.pid}`)
+```
+
+`detached: true` calls `setsid` on POSIX, so the monitor leaves the CLI's session and its terminal. Closing the
+terminal or pressing Ctrl-C in the CLI no longer reaches it. `unref()` lets the CLI exit while the child is still
+running, and the three `ignore`s mean no pipe ties the two together. Leave one out and the CLI either waits or the
+monitor dies on a broken pipe.
+
+## Core: state as a function
+
+The monitor's state is the `ContainerState` union from the module intro. What it must never do is overwrite that
+state freely. A late `Exited` event arriving for a container that was already restarted must not mark the new one
+dead. So every change goes through one pure function that accepts only the legal moves:
+
+```ts
+type ContainerState =
+  | { readonly _tag: "Created" }
+  | { readonly _tag: "Running"; readonly pid: number; readonly startedAt: number }
+  | { readonly _tag: "Exited"; readonly code: number; readonly finishedAt: number }
+
+type MonitorEvent =
+  | { readonly _tag: "Started"; readonly pid: number; readonly at: number }
+  | { readonly _tag: "Exited"; readonly code: number; readonly at: number }
+
+function transition(state: ContainerState, event: MonitorEvent): ContainerState | undefined {
+  if (state._tag === "Created" && event._tag === "Started") {
+    return { _tag: "Running", pid: event.pid, startedAt: event.at }
+  }
+  if (state._tag === "Running" && event._tag === "Exited") {
+    return { _tag: "Exited", code: event.code, finishedAt: event.at }
+  }
+  return undefined
+}
+```
+
+The exercise returns a `Result` with an error message instead of `undefined`, and adds a third event,
+`SpawnFailed`, which takes `Created` straight to `Exited` with code 127, the shell's "command not found". Time comes
+in as the event's `at`, so a test uses plain numbers ([time is an input](/testing/time/)). `Exited` is final: no
+event leaves it. The shell treats an illegal transition as a bug in the monitor and throws, because it cannot happen
+unless the shell wired the events wrongly.
+
+## Core: framing log lines
+
+The container writes to a pipe, and the monitor reads it in chunks. A chunk boundary can fall anywhere, including in
+the middle of a word, so a chunk is not a line. The framer keeps the unfinished tail as a *carry* and joins it to the
+next chunk:
+
+```ts
+function frameLines(carry: string, chunk: string): { lines: string[]; carry: string } {
+  const parts = (carry + chunk).split("\n")
+  const rest = parts.pop() ?? ""
+  return { lines: parts, carry: rest }
+}
+
+const first = frameLines("", "started\nlistening on po")
+const second = frameLines(first.carry, "rt 8080\n")
+console.log(first.lines, second.lines)
+```
+
+`split("\n")` always returns at least one piece. The last piece is whatever followed the final newline: empty if the
+chunk ended on a newline, otherwise the unfinished line. When the pipe closes, whatever is left in the carry is a last
+line without a newline, and it must still be logged. Dropping it is the bug that makes a crash message vanish, since
+a dying program often prints without a trailing newline.
+
+Each line goes to the log file with a time and its stream: `2025-01-02T03:04:05.006Z stderr disk full`. One record
+per line keeps `tsbox logs` simple, and the stream name lets it show stderr in another colour. The stream is decoded
+with `TextDecoder` using `{ stream: true }`, because a chunk can also end inside a multi-byte character.
+
+## Core: a path that fits, and a state message
+
+A Unix socket is a file whose path is stored in a small fixed field, `sun_path`: 104 bytes on macOS and 108 on Linux,
+including the terminating zero byte. A longer path does not give a nice error, it gives `ENAMETOOLONG` or, worse, a
+silently truncated name. Temp directories on macOS are already long (`/var/folders/7h/.../T/`), so a deep container
+directory overflows easily. The core checks the path before anything is created, counts UTF-8 bytes (not
+characters), and the tests use a short `mkdtemp` directory. In real tsbox the socket sits in a short runtime
+directory for the same reason.
+
+What goes over the socket is the state, as one JSON line. The reader of that line must treat it as `unknown`, even
+though tsbox wrote it: a monitor from an older tsbox may be answering, and a file in the wrong place could be some
+other program's socket. `decodeState` checks the tag and the numbers by hand, the same way
+[the networking module](/networking/boundary/) does for a request body.
+
+## Shell: Bun.listen on a Unix socket
+
+Bun's socket API has the same shape for TCP and Unix sockets. `Bun.listen({ unix })` returns a listener, and handlers
+receive each connection:
+
+```ts
+const listener = Bun.listen<undefined>({
+  unix: "/tmp/tsbox-web.sock",
+  socket: {
+    data(socket, data) {
+      if (data.toString().trim() === "state") socket.write('{"_tag":"Created"}\n')
+      socket.end()
+    },
+  },
+})
+
+const reply = Promise.withResolvers<string>()
+let text = ""
+const client = await Bun.connect<undefined>({
+  unix: "/tmp/tsbox-web.sock",
+  socket: {
+    data(_socket, data) {
+      text += data.toString()
+    },
+    close() {
+      reply.resolve(text)
+    },
+  },
+})
+client.write("state\n")
+console.log(await reply.promise)
+listener.stop(true)
+```
+
+The type to know is `Socket<Data>`: `write` queues bytes, `end` flushes and closes, and the `close` handler on the
+client tells it the reply is complete. `listener.stop(true)` also closes live connections. Two things differ from TCP.
+Binding to a path that already exists fails, because the file of a crashed monitor is still there, so a real
+monitor deletes a stale socket file before it listens (the exercise's shell leaves that out, because its tests use a fresh directory). And the path is a file: its permissions decide who may talk to the monitor, which is what you
+want for a per-user tool.
+
+The `monitor.ts` file below is the whole shell. It checks the path, opens the socket first (so `ps` can ask about a
+container that is still `Created`), spawns the child with piped output, pumps each stream through the framer into the
+log file one write at a time, and applies `Exited` only after the child is gone and its output is written. When the
+program cannot be started at all, `Bun.spawn` throws, and the monitor reports that as `SpawnFailed`, an exited
+container with code 127, so the user sees a state and not a stack trace. The socket stays up after the exit so that
+`ps` can still read the final state until `close()` is called.
+
+<Aside type="note" title="Why not a pipe or a TCP port?">
+A Unix socket needs no port number to allocate or collide on, it is reachable only through the filesystem, and the
+kernel reports the peer's user id, so tsbox can refuse other users. A TCP port on `localhost` is open to every
+process on the machine.
+</Aside>
+
+## Exercise
+
+Local, because the second half of the tests spawns real children and opens a real Unix socket in a temporary
+directory. Copy `main.starter.ts` into the Relay project from [tooling](/m1/tooling/) as `main.ts`, copy `monitor.ts`
+unchanged, add the test file, and run `bun test`.
+
+You write the pure core in `main.ts`. The starter accepts every transition (and marks a failed spawn as code 1),
+splits chunks with no carry, formats log lines with a raw number, accepts any socket path and trusts the state
+message without checking it. The tests check each rule exactly, then run the real monitor on `sh -c` commands: both
+streams reach the log with a partial last line kept, a second client reads the running state over the socket and
+still reads the final state after the child ends, and a program that does not exist becomes an exited 127 container.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={monitor} lang="ts" title="monitor.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Run it for real
+
+Unix sockets and `setsid` work on macOS and Linux alike, so you can try the monitor on your own machine. Run it from
+the folder with `main.ts` and `monitor.ts`:
+
+```sh
+bun -e 'const { startMonitor } = await import("./monitor.ts"); const m = await startMonitor({ cmd: ["sh", "-c", "for i in 1 2 3; do echo tick $i; sleep 1; done"], logPath: "/tmp/web.log", socketPath: "/tmp/web.sock", now: Date.now }); if (m.ok) { await m.value.done; m.value.close() }'
+```
+
+In a second terminal, while it runs, `cat /tmp/web.log` shows the ticks arriving, and
+`bun -e 'const { askState } = await import("./monitor.ts"); console.log(await askState("/tmp/web.sock"))'` prints the
+`Running` state. Cleaning up is on you: `rm /tmp/web.sock /tmp/web.log`.
+
+## Recap
+
+- tsbox has no daemon. A monitor process per container owns the child, the log and a Unix socket, and outlives the CLI (`detached: true`, `unref()`, stdio `"ignore"`).
+- State changes go through one pure `transition`. Illegal moves are errors, `Exited` is final, and time is passed in.
+- Pipe chunks are not lines: keep a carry, flush it at the end, and log each line with its time and stream.
+- A Unix socket path is limited to about 104 bytes. Check it up front, and decode what comes over the socket as `unknown`.
+- `Bun.listen({ unix })` and `Bun.connect({ unix })` give you `Socket` handlers. Stale socket files and a missing program are normal cases to handle, not crashes.
+
+## Further reading
+
+- [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html): Unix domain sockets and their path length limit.
+- [Spawn (Bun)](https://bun.com/docs/runtime/child-process): watching a child process from Bun.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/monitor" />

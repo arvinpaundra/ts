@@ -1,0 +1,26 @@
+---
+title: "OS · tsbox"
+description: "Build `tsbox`, a small container CLI that works like podman: no daemon, no root."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Build `tsbox`, a small container CLI that works like podman: no daemon, no root. Run it inside `podman machine` for real isolation, or with the process-only driver on macOS.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [`Bun.spawn`, stdio and exit codes](/os/spawn/) |
+| 2 | [Signals: SIGINT, SIGTERM, graceful shutdown](/os/signals/) |
+| 3 | [`tsbox pull`: an OCI registry over HTTP, with hand-written manifest decoders](/os/pull/) |
+| 4 | [`tsbox run`: overlayfs, `unshare`, `chroot`, rootless user namespaces](/os/run/) |
+| 5 | [cgroups v2 limits by writing files](/os/cgroups/) |
+| 6 | [The per-container monitor and its Unix socket](/os/monitor/) |
+| 7 | [`tsbox ps`, `logs`, `stop`: a JSON-RPC protocol as a discriminated union](/os/protocol/) |
+| 8 | [Two isolation drivers behind one interface](/os/drivers/) |
+
+Every exercise runs in your own project with `bun test`, and every test passes on macOS: the Linux-only parts are pure functions you test anywhere, and each Linux lesson ends with commands to run it for real inside `podman machine`.

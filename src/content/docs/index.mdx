@@ -1,0 +1,36 @@
+---
+title: Course map
+description: TypeScript from zero to advanced types, one real project at a time.
+---
+import { CardGrid, LinkCard } from "@astrojs/starlight/components"
+
+Every lesson goes **concept → real use case → exercise**. The core modules build **Relay**, a
+webhook-ingestion and job-processing service. The OS module builds **tsbox**, a small podman-style
+container CLI.
+
+## Core
+
+<CardGrid>
+  <LinkCard title="M1 · Foundations" description="Relay's typed config loader." href="/m1/" />
+  <LinkCard title="M2 · Modeling the domain" description="Webhook payloads and the job state machine." href="/m2/" />
+  <LinkCard title="M3 · Generics & composition" description="Retry, timeout, a typed pipe: the generic machinery." href="/m3/" />
+  <LinkCard title="M4 · Type-level programming" description="Route params and env schemas computed from strings." href="/m4/" />
+  <LinkCard title="M5 · Architecture with types" description="Dependency injection, typed errors, resources." href="/m5/" />
+  <LinkCard title="M6 · Functional programming" description="Functional core, imperative shell. Capstone: effects as values." href="/m6/" />
+</CardGrid>
+
+## Deep
+
+<CardGrid>
+  <LinkCard title="Inside the checker" description="How the compiler decides, where it lies, and type-level parsing. Capstone: a typed SQL builder." href="/deep/" />
+</CardGrid>
+
+## Extras
+
+<CardGrid>
+  <LinkCard title="T · Testing" description="bun test, type tests, property tests." href="/testing/" />
+  <LinkCard title="D · Declarations & packaging" description="Read, write and publish .d.ts files." href="/declarations/" />
+  <LinkCard title="C · Concurrency & streams" description="Fan-out, backpressure, cancellation." href="/concurrency/" />
+  <LinkCard title="N · Networking" description="A typed HTTP API, client, SSE and WebSockets." href="/networking/" />
+  <LinkCard title="OS · tsbox" description="A daemonless, rootless container CLI." href="/os/" />
+</CardGrid>

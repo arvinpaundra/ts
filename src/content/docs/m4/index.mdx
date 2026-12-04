@@ -1,0 +1,27 @@
+---
+title: "M4 · Type-level programming"
+description: "Types computed from strings: route params, env schemas, deep-readonly config."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay's HTTP layer and config get types computed from other types and from strings: route params from `"/hooks/:source/:id"`, handler maps derived from the event union, deep-readonly config with deep-partial overrides, and branded ids that can't be mixed up. You write the kind of type-level code libraries are made of, and learn when not to.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Conditional types and `infer`](/m4/conditional/) |
+| 2 | [Distributive conditional types](/m4/distributive/) |
+| 3 | [Mapped types and key remapping](/m4/mapped/) |
+| 4 | [Template literal types: route params from a path](/m4/template-literals/) |
+| 5 | [Recursive types: JSON, deep readonly, deep partial](/m4/recursive/) |
+| 6 | [Re-implementing the built-in utility types](/m4/utility-types/) |
+| 7 | [Variadic tuple types](/m4/variadic/) |
+| 8 | [Branded and phantom types](/m4/brands/) |
+| 9 | [`NoInfer` and inference control](/m4/noinfer/) |
+| 10 | [Declaration merging and module augmentation](/m4/augmentation/) |
+| 11 | [Capstone: a typed router](/m4/capstone/) |

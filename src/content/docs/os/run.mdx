@@ -1,0 +1,211 @@
+---
+title: "tsbox run: overlayfs, unshare, chroot"
+description: "Start a container without root: a plan of directories and mounts as pure data, rendered into one unshare command."
+sidebar:
+  label: "4 · tsbox run: overlayfs, unshare, chroot"
+  order: 4
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-04-run/main.starter.ts?raw"
+import tests from "../../../exercises/os-04-run/main.test.ts?raw"
+
+The image is on disk after lesson 3: a few directories of files, one per layer. `tsbox run` has to turn them into a
+root file system the process can write to, hide the host from it, and do all of that as a normal user. The first
+attempt assembled one long shell string, and a container command containing `$(whoami)` ran on the host before the
+container existed.
+
+The split from [functional core, imperative shell](/m6/pure-functions/) is what makes this lesson testable on a Mac.
+The core is `planRun(spec, paths)`: it returns data (directories, mounts in order, flags) and never touches the disk. A
+second pure function, `toUnshareArgv(plan)`, renders that plan as an argv. The shell, a dozen lines, creates the
+directories and spawns the argv. Only the shell needs Linux.
+
+<Aside type="caution" title="Linux only">
+Namespaces, overlayfs and `unshare` are Linux features. macOS has none of them, so the tests in this lesson check
+the plan and the argv as data, and the real run happens inside `podman machine ssh` (see "Run it for real").
+</Aside>
+
+## Rootless: user namespaces
+
+Containers need root-like powers inside: mounting file systems, changing the hostname, being pid 1. Running tsbox as
+real root would make every container escape a full host compromise. A **user namespace** gives a process its own idea
+of user ids. Inside, the process is uid 0; outside, the kernel maps that to your ordinary uid, so "root" in the
+container owns nothing on the host except what you own.
+
+```sh
+unshare --user --map-root-user id -u     # prints 0, while you are still a normal user
+```
+
+`--map-root-user` writes a one-line map, "inside 0 is outside me, count 1". With only one uid mapped, a container that
+wants several users (the `www-data` and `postgres` of real images) cannot have them. Podman solves that with the
+`newuidmap` helper and the ranges in `/etc/subuid`: a second step for later. This lesson keeps the single mapping.
+
+## Namespaces and `unshare`
+
+`unshare` runs a program in new namespaces. Each flag hides one part of the host:
+
+| Flag | Namespace | What the container no longer shares |
+| ---- | --------- | ----------------------------------- |
+| `--user` | user | uids and gids (see above) |
+| `--mount` | mount | the mount table: mounts made inside stay inside |
+| `--pid` | pid | process ids: the container sees itself as pid 1 |
+| `--fork` | | needed with `--pid`: the child, not `unshare`, becomes pid 1 |
+| `--uts` | uts | the hostname |
+| `--ipc` | ipc | shared memory and message queues |
+
+The network namespace (`--net`) is left out on purpose, and the container shares the host's network. A private
+network without root needs a user-space helper (slirp4netns, pasta), a lesson of its own.
+
+## overlayfs: layers you can write to
+
+Layers are read-only and shared between containers. A container must still be able to write. **overlayfs** stacks
+directories into one view:
+
+- `lowerdir`: the read-only layers, **top layer first**, separated by `:`.
+- `upperdir`: a directory that receives every write, and deletions as marker files.
+- `workdir`: scratch space the kernel needs on the same file system as `upperdir`.
+- the mount target: the **merged** view, which becomes the container's root.
+
+```sh
+mount -t overlay overlay -o lowerdir=/layers/app:/layers/base,upperdir=$C/upper,workdir=$C/work $C/merged
+```
+
+Removing the container is `rm -r $C`, and the layers are untouched. Two details are easy to get wrong. The `lowerdir`
+list is split on `:` and the option string on `,`, so a layer path containing either one breaks the mount
+(or, if it came from a manifest, injects an option). The kernel documents a backslash escape for `:`, but the plan
+rejects both characters outright, which is safer than escaping. And order matters: reverse the layers and an
+old file shadows the new one.
+
+Mounting overlayfs as a normal user inside a user namespace works on recent kernels (5.11 is the version usually cited) with the
+`userxattr` option. On older kernels use **fuse-overlayfs**, a user-space program that does the same job, and `paths.overlay`
+chooses between them. Detecting which one works is a capability check that lesson 8 turns into a startup decision.
+
+## chroot, and why pivot_root is better
+
+After the mounts, the process needs `merged` as its `/`. `chroot` does that: it changes the root directory for one
+program. It is simple and enough for this lesson, but it has known escapes for a process that is root inside the
+container. Real runtimes use `pivot_root`, which moves the old root under a directory (`put_old`) and makes the new one the root of the *mount namespace*.
+The runtime then unmounts the old root, so the host tree is gone rather than just out of reach. Inside the new mount namespace we also mount a fresh `proc`
+(so `ps` shows only the container's processes) and a `tmpfs` on `/dev`.
+
+## The plan
+
+```ts
+type Mount =
+  | { readonly _tag: "Overlay"; readonly driver: "kernel" | "fuse"; readonly lower: readonly string[]; readonly upper: string; readonly work: string; readonly target: string }
+  | { readonly _tag: "Proc"; readonly target: string }
+  | { readonly _tag: "Tmpfs"; readonly target: string; readonly options: string }
+
+interface RunPlan {
+  readonly rootfs: string
+  readonly dirs: readonly string[] // created first, in order
+  readonly mounts: readonly Mount[] // applied in order: the overlay must exist before /proc is mounted inside it
+  readonly flags: readonly string[] // unshare flags
+  readonly env: readonly string[]
+  readonly cmd: readonly string[]
+}
+
+declare const plan: RunPlan
+for (const mount of plan.mounts) {
+  switch (mount._tag) {
+    case "Overlay":
+      console.log(mount.lower.join(":"))
+      break
+    case "Proc":
+    case "Tmpfs":
+      console.log(mount.target)
+      break
+  }
+}
+```
+
+A plan is the container's recipe as a value. A test compares it with `toEqual`; a future `tsbox run --dry-run` prints it;
+and the code that finally executes it has no decisions left to make.
+
+## Rendering without injection
+
+`unshare` takes the mount commands as a script for `sh -c`. Two rules keep data out of code:
+
+1. Every path and env entry that appears in the script goes through `shellQuote`: wrap in single quotes, and write each
+   `'` inside as `'\''` (close the quote, an escaped quote, reopen). Inside single quotes the shell interprets nothing.
+2. The container command is **not in the script**. It is passed after the script as arguments and used as `"$@"`.
+   `sh -c script name a b c` makes `$0 = name` and `$@ = a b c`, with no re-parsing, the same pattern as lesson 1.
+
+```ts
+function shellQuote(text: string): string {
+  return `'${text.replaceAll("'", `'\\''`)}'`
+}
+
+const cmd = ["sh", "-c", "echo $(whoami); 'rm' -rf /"]
+const script = `exec chroot '/containers/web-1/merged' "$@"`
+const argv = ["unshare", "--user", "--map-root-user", "--mount", "--", "sh", "-c", script, "tsbox-init", ...cmd]
+console.log(shellQuote("it's"), argv.length) // 'it'\''s' 12
+```
+
+`env -i` before `chroot` clears the host's environment, so the container sees only the variables in the spec
+(plus a default `PATH`): a host `AWS_SECRET_ACCESS_KEY` must not leak in. Names are checked against
+`[A-Za-z_][A-Za-z0-9_]*` first, because a name containing `=` or a space would change the meaning of the entry.
+
+## Run it for real
+
+The shell is small. In `podman machine ssh` (a Fedora CoreOS VM, Linux, with `bun` installed there) get a root file
+system, run the plan, then look from the inside. The Alpine mini root file system is a single tarball:
+
+```sh
+podman machine ssh
+mkdir -p ~/layers/alpine && cd ~/layers/alpine
+curl -L https://dl-cdn.alpinelinux.org/alpine/v3.20/releases/aarch64/alpine-minirootfs-3.20.3-aarch64.tar.gz | tar -xz
+```
+
+Use `x86_64` in the URL on an Intel machine. Then the shell, in `shell.ts` next to your `main.ts`:
+
+```js
+import { mkdirSync } from "node:fs"
+import { planRun, toUnshareArgv } from "./main.ts"
+
+const spec = { id: "demo", image: "alpine", cmd: ["sh", "-c", "id -u; hostname; ps; echo hi > /note; ls /"], env: {}, limits: {} }
+const home = process.env.HOME
+const planned = planRun(spec, { root: `${home}/containers`, layers: [`${home}/layers/alpine`], overlay: "kernel" })
+if (!planned.ok) throw new Error(planned.error)
+
+for (const dir of planned.value.dirs) mkdirSync(dir, { recursive: true })
+const child = Bun.spawn(toUnshareArgv(planned.value), { stdin: "inherit", stdout: "inherit", stderr: "inherit" })
+process.exit(await child.exited)
+```
+
+```sh
+bun shell.ts
+ls ~/containers/demo/upper          # the "note" file is here; ~/layers/alpine is unchanged
+```
+
+Expect `0` for the uid, the hostname of the VM or `localhost` (we did not change it), and a `ps` with only a handful of
+processes. If `mount` fails with "wrong fs type" or "permission denied", the kernel cannot mount overlayfs unprivileged:
+install `fuse-overlayfs` and pass `overlay: "fuse"`. The mount points `/proc` and `/dev` must exist in the image: the Alpine mini root file system has them. Nothing here can be proven on macOS: do not expect `unshare` to exist there.
+
+## Exercise
+
+Local. Copy the starter into the Relay project as `main.ts`, and the tests next to it. They run anywhere: they only
+compare data. The starter wraps strings in double quotes and joins the command into one string, so
+nothing is quoted and the plan is ignored.
+
+Implement `planRun` (validation order is in the starter), `shellQuote` and `toUnshareArgv`. The tests check the plan
+exactly, the argv exactly (kernel and fuse variants), hostile commands and paths, sorted env, and every error message.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Rootless means a user namespace: root inside, your uid outside.
+- `unshare` flags choose what to hide: mounts, pids, hostname, ipc. Networking needs a helper and is left out.
+- overlayfs stacks read-only `lowerdir`s (top first) under a writable `upperdir`, and the merged view is the root.
+- `chroot` is enough here; `pivot_root` is what real runtimes use.
+- Build the recipe as data (`RunPlan`), render it with quoted paths and the command as `"$@"`, then execute it in a thin shell.
+
+## Further reading
+
+- [Overlay Filesystem (Linux kernel)](https://docs.kernel.org/filesystems/overlayfs.html): lowerdir, upperdir and workdir.
+- [unshare(1)](https://man7.org/linux/man-pages/man1/unshare.1.html): the namespace flags used here.
+- [pivot_root(2)](https://man7.org/linux/man-pages/man2/pivot_root.2.html): how real runtimes switch the root.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/run" />

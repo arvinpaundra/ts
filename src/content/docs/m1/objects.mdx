@@ -1,0 +1,173 @@
+---
+title: "Object types and optional fields"
+description: "Layer Relay's settings: defaults, then environment overrides, without undefined sneaking in."
+sidebar:
+  label: "4 · Object types"
+  order: 4
+---
+import { Aside } from "@astrojs/starlight/components"
+import Playground from "../../../components/Playground.astro"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/m1-04-objects/main.starter.ts?raw"
+import tests from "../../../exercises/m1-04-objects/main.test.ts?raw"
+
+Relay's settings come in layers. Built-in defaults come first, and the environment overrides some
+of them. The obvious merge is `{ ...defaults, ...overrides }`, and it has a bug the compiler can
+catch only if you describe the objects precisely: an override that is *present but `undefined`*
+wipes out the default.
+
+## Object types
+
+An object type lists properties and their types. Write it inline, or name it with `interface` or
+`type` (the difference is lesson 8):
+
+```ts
+interface Settings {
+  readonly port: number
+  readonly queueUrl: string
+  timeoutMs?: number
+}
+
+const s: Settings = { port: 8080, queueUrl: "localhost:6379" }
+
+// @ts-expect-error: cannot assign to 'port' because it is a read-only property
+s.port = 9000
+```
+
+- `readonly` stops reassignment through this type. It is shallow: a `readonly` property holding an
+  object still lets you change that object's own properties.
+- `?` makes the key optional. Reading `s.timeoutMs` gives `number | undefined`.
+
+## Structural typing
+
+TypeScript compares objects by shape, not by name. Any value with the right properties is
+accepted, whatever it was declared as, and extra properties are fine:
+
+```ts
+interface HasPort {
+  readonly port: number
+}
+
+function listen(target: HasPort) {
+  return target.port
+}
+
+const settings = { port: 8080, queueUrl: "localhost:6379" }
+listen(settings) // fine: it has a port, and the extra property is ignored
+```
+
+## Excess property checks
+
+There is one exception. An object literal written *directly* where a type is expected may not
+have properties the type doesn't list. A literal has no other use for an extra key, so it's almost
+always a typo:
+
+```ts
+interface Settings {
+  readonly port: number
+  readonly queueUrl?: string
+}
+
+// @ts-expect-error: 'queueURL' does not exist in type Settings. Did you mean 'queueUrl'?
+const s: Settings = { port: 8080, queueURL: "localhost:6379" }
+```
+
+Without this check, `queueURL` would be ignored silently and `queueUrl` would stay unset.
+
+## Index signatures and `Record`
+
+When the keys aren't known ahead of time, like environment variables, use an index signature.
+`Record<K, V>` is the shorthand:
+
+```ts
+type Env = { [name: string]: string | undefined }
+type SameEnv = Record<string, string | undefined>
+
+const env: Env = { PORT: "8080" }
+const port = env.PORT // string | undefined
+```
+
+Include `undefined` in the value type. Any key might be missing, and `noUncheckedIndexedAccess`
+adds `undefined` to index-signature reads even if you forget.
+
+## `Partial`, `Required`, `Readonly`
+
+These built-in types transform every property at once. You'll see how they're written in M4. For
+now:
+
+```ts
+interface Settings {
+  port: number
+  queueUrl: string
+}
+
+type Overrides = Partial<Settings> // { port?: number; queueUrl?: string }
+type Frozen = Readonly<Settings> // every property readonly
+
+const o: Overrides = { port: 3000 }
+```
+
+## Missing is not `undefined`
+
+With `exactOptionalPropertyTypes`, `port?: number` means *the key may be absent*. It doesn't mean
+"the key may hold `undefined`". That difference decides what a spread does:
+
+```ts
+interface Settings {
+  port: number
+  timeoutMs: number
+}
+
+const defaults: Settings = { port: 8080, timeoutMs: 5000 }
+const fromEnv = (raw: string | undefined): Partial<Settings> =>
+  // @ts-expect-error: undefined is not assignable to number (the key must be left out instead)
+  ({ port: raw === undefined ? undefined : Number(raw) })
+
+const merged = { ...defaults, ...fromEnv(undefined) }
+// without the flag: { port: undefined, timeoutMs: 5000 }, and the default is gone
+```
+
+A spread copies every key that is present, including keys whose value is `undefined`. The flag
+turns that runtime bug into the error above. The fix is to leave the key out with a conditional
+spread:
+
+```ts
+interface Settings {
+  port: number
+  timeoutMs: number
+}
+
+const fromEnv = (raw: string | undefined): Partial<Settings> => ({
+  ...(raw === undefined ? {} : { port: Number(raw) })
+})
+```
+
+Spreading `{}` adds nothing, so the key exists only when there is a value.
+
+<Aside type="tip" title="Checking an optional key">
+`"tls" in settings` tells you whether the key is present. `settings.tls !== undefined` tells you
+whether it has a value. With `exactOptionalPropertyTypes` both answers agree, which is the point.
+</Aside>
+
+## Exercise
+
+`fromEnv` builds the override layer. Remove the `undefined` values, fix the typo the compiler
+finds, and read TLS as an all-or-nothing pair.
+
+<Playground id="m1-04-objects" title="Exercise · layer defaults and environment overrides" file="src/settings.ts" code={starter} tests={tests} />
+
+## Recap
+
+- Objects are compared by shape. Extra properties are allowed, except in a literal written in place.
+- `readonly` blocks reassignment (shallowly). `?` makes a key optional.
+- Use `Record<string, V | undefined>` for unknown keys.
+- With `exactOptionalPropertyTypes`, an optional key is absent, never `undefined`. Build objects
+  with conditional spreads so spreads can't wipe defaults.
+
+## Further reading
+
+- [Handbook: Object Types](https://www.typescriptlang.org/docs/handbook/2/objects.html): object types, optional and readonly properties.
+- [TSConfig Reference](https://www.typescriptlang.org/tsconfig/): `exactOptionalPropertyTypes`.
+- [Handbook: Utility Types](https://www.typescriptlang.org/docs/handbook/utility-types.html): `Partial`, `Required`, `Readonly` and `Record`.
+
+<ModuleProgress module="m1" title="M1 · Foundations" current="m1/objects" />

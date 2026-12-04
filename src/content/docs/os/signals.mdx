@@ -1,0 +1,168 @@
+---
+title: "Signals and graceful shutdown"
+description: "Stop a container the way podman does: SIGTERM, a grace period, then SIGKILL, with the timer injected so tests never wait."
+sidebar:
+  label: "2 · Signals and graceful shutdown"
+  order: 2
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-02-signals/main.starter.ts?raw"
+import tests from "../../../exercises/os-02-signals/main.test.ts?raw"
+
+The first `tsbox stop` killed containers with `SIGKILL`. It was fast and it was wrong: a Relay database container
+had buffered writes in memory, never got the chance to flush them, and came back with the last few seconds missing.
+The kernel does not ask a `SIGKILL` victim for anything. The fix is the sequence every container runtime uses:
+ask nicely, wait a grace period, then force.
+
+## What the signals mean
+
+A signal is a small message the kernel delivers to a process. Five matter here, and their numbers are the same on
+macOS and Linux:
+
+| Signal | Number | Meaning | Can the program handle it? |
+| ------ | ------ | ------- | -------------------------- |
+| `SIGHUP` | 1 | the terminal went away; often "reload config" | yes |
+| `SIGINT` | 2 | Ctrl-C | yes |
+| `SIGQUIT` | 3 | Ctrl-\\, quit and dump core | yes |
+| `SIGKILL` | 9 | die now | no |
+| `SIGTERM` | 15 | please shut down (the default of `kill`) | yes |
+
+A process that handles `SIGTERM` can finish the request it is serving, flush its buffers and exit. `SIGKILL` and
+`SIGSTOP` cannot be caught, blocked or ignored, which is exactly why they are the last resort and not the first.
+
+When a process dies from a signal, a shell reports its exit code as `128 + n`: 130 for Ctrl-C, 137 for `SIGKILL`, 143
+for `SIGTERM`. Seeing 137 in a container's exit status means "killed, probably out of memory or by a forced stop".
+
+```ts
+type Signal = "SIGHUP" | "SIGINT" | "SIGQUIT" | "SIGKILL" | "SIGTERM"
+
+const NUMBER: Record<Signal, number> = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 }
+
+function exitCodeForSignal(signal: Signal): number {
+  return 128 + NUMBER[signal]
+}
+
+console.log(exitCodeForSignal("SIGTERM")) // 143
+```
+
+## Handling a signal in Bun
+
+In the program that should shut down, register a handler. While a handler exists, the default action (die) is replaced
+by your code:
+
+```ts
+let stopping = false
+
+process.on("SIGTERM", () => {
+  if (stopping) return // a second SIGTERM must not start a second shutdown
+  stopping = true
+  console.log("draining")
+  // finish in-flight work, close files, then:
+  process.exit(0)
+})
+```
+
+Do the shutdown once, keep the handler short, and finish with an exit code that tells the truth. A handler that
+catches `SIGTERM` and then forgets to exit is a container that can only be stopped with `SIGKILL`: that is the bug the
+real test in the exercise reproduces.
+
+Wire it to the cancellation you already have. The handler does not do the work, it only calls `abort()`, and every
+layer that waits watches the signal ([cancellation](/m5/cancellation/)):
+
+```ts
+const shutdown = new AbortController()
+for (const name of ["SIGINT", "SIGTERM"] as const) {
+  process.on(name, () => shutdown.abort(new Error(`received ${name}`)))
+}
+
+async function worker(signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    await Bun.sleep(100)
+  }
+}
+await worker(shutdown.signal)
+```
+
+## Forwarding signals to a child
+
+tsbox is the parent of the container process. A terminal sends Ctrl-C to every process in the foreground process
+group, but a container is started in its own session so it can outlive the CLI (lesson 6). Then nothing reaches it
+unless tsbox forwards the signal, and the container keeps running with nobody to stop it.
+Forwarding is a listener that calls `child.kill(signal)`, and a function that removes the listeners again, so a
+long-lived parent does not leak them. The exercise's `forwardSignals(source, child, signals)` takes the
+signal source as a port (`process` in production, a map in tests).
+
+## Stop with a grace period
+
+`stopWithGrace(child, graceMs, timers)` is a small state machine:
+
+```
+Running --SIGTERM sent, timer started--> Stopping
+Stopping --child exits first--> Graceful (timer cleared)
+Stopping --timer fires first--> SIGKILL sent --child exits--> Killed
+already exited --> AlreadyExited (nothing sent)
+```
+
+The only moving part is time, so time is a port ([dependencies as types](/m5/dependencies/), and the same idea as
+[testing time](/testing/time/)):
+
+```ts
+interface Timers {
+  setTimeout(fn: () => void, ms: number): number
+  clearTimeout(handle: number): void
+}
+
+interface Stoppable {
+  readonly exitCode: number | null
+  readonly exited: Promise<number>
+  kill(signal: "SIGTERM" | "SIGKILL"): void
+}
+
+async function stopWithGrace(child: Stoppable, graceMs: number, timers: Timers): Promise<"graceful" | "killed"> {
+  child.kill("SIGTERM")
+  let escalated = false
+  const handle = timers.setTimeout(() => {
+    escalated = true
+    child.kill("SIGKILL")
+  }, graceMs)
+  await child.exited
+  timers.clearTimeout(handle) // the child won the race: no stray SIGKILL later
+  return escalated ? "killed" : "graceful"
+}
+```
+
+Two details cause real incidents. Clearing the timer matters: a leftover timer would send `SIGKILL` to a pid the kernel
+may by then have given to an unrelated process. And checking `exitCode !== null` first matters: signalling a finished
+child is at best a no-op and at worst the same pid-reuse bug. (The exercise returns a tagged result and handles the
+already-exited case; this snippet is the core idea only.)
+
+In tests, `Timers` is a fake whose timers fire when the test says so, and a fake child records which signals it got.
+Then "SIGTERM first, SIGKILL only if the timer fires" is an assertion about a list, and takes no time.
+
+## Exercise
+
+Local, because the last two tests spawn a real child. Copy the starter into the Relay project as `main.ts` and the
+tests next to it. The tests also run on macOS: signals work the same way there.
+
+The starter sends `SIGKILL` at once and ignores the timer. Your version passes the fake-timer tests (one timer of
+exactly `graceMs`, cleared when the child exits first, `SIGKILL` once and only after it fires, no signal for an
+already-exited child, listeners removed by `forwardSignals`) and then two real ones: a child that traps `SIGTERM`
+and ignores it must be killed after the grace period (code 137), and a child that exits on `SIGTERM` must not be.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- `SIGTERM` asks, `SIGKILL` forces. A process can handle the first, never the second.
+- Death by signal reads as `128 + n`: 130, 137, 143.
+- A handler should be short, run once, and end with an honest exit. Turn the signal into an `AbortController.abort()`.
+- A parent that does not forward signals leaves its child running after Ctrl-C.
+- Graceful stop is SIGTERM, a timer, SIGKILL. Inject the timer, clear it when the child wins, skip children that already exited.
+
+## Further reading
+
+- [signal(7)](https://man7.org/linux/man-pages/man7/signal.7.html): what each signal means and which ones cannot be caught.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/signals" />

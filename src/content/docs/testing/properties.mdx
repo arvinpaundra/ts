@@ -1,0 +1,219 @@
+---
+title: "Property-based tests with fast-check"
+description: "Test Relay's backoff and job codec with generated inputs: properties, arbitraries, shrinking and seeds."
+sidebar:
+  label: "3 · Property-based tests with fast-check"
+  order: 3
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/t-03-properties/main.starter.ts?raw"
+import schedule from "../../../exercises/t-03-properties/schedule.ts?raw"
+import codec from "../../../exercises/t-03-properties/codec.ts?raw"
+import tests from "../../../exercises/t-03-properties/main.test.ts?raw"
+
+Relay's retry delay passed its tests for a year: attempts 0, 1, 2 gave 100, 200, 400. Then a job
+failed thirty-one times in a row and the worker slept for a negative number of milliseconds, which
+`setTimeout` treats as zero, and hammered a customer's endpoint in a tight loop. The code used
+`1 << attempt`, which wraps at 32 bits. No one had written a test for attempt 31, because no one
+thinks of attempt 31.
+
+An example test checks the inputs you thought of. A *property* test states a rule that must hold for
+all inputs, and a library generates hundreds of them, including the ones you did not think of.
+
+## Example vs property
+
+```ts
+import { expect, test } from "bun:test"
+
+const backoff = (attempt: number, baseMs: number, capMs: number) => Math.min(capMs, baseMs * 2 ** attempt)
+
+test("example: attempt 2 is 400 ms", () => {
+  expect(backoff(2, 100, 10_000)).toBe(400)
+})
+```
+
+The example says nothing about attempt 31. The property says: *for every attempt, the delay is at
+most the cap*. You write the rule, not the inputs.
+
+## `fc.assert(fc.property(...))`
+
+fast-check is a library for this. Import it as a default import. `fc.property` takes arbitraries
+(generators) and a function that checks one generated case. `fc.assert` runs it 100 times by default
+and throws on the first failure, so it works inside any `test`:
+
+```ts
+import fc from "fast-check"
+import { test } from "bun:test"
+
+const backoff = (attempt: number, baseMs: number, capMs: number) => Math.min(capMs, baseMs * 2 ** attempt)
+
+test("the delay never exceeds the cap", () => {
+  fc.assert(
+    fc.property(fc.nat(300), fc.integer({ min: 1, max: 1000 }), (attempt, baseMs) => {
+      return backoff(attempt, baseMs, 30_000) <= 30_000
+    }),
+  )
+})
+```
+
+The property function either returns a boolean or throws, so you can also use `expect` inside it.
+`fc.nat(300)` is an integer from 0 to 300 and `fc.integer({ min, max })` a bounded one.
+
+## Arbitraries for Relay data
+
+Build bigger values from small arbitraries. `fc.record` makes objects, `fc.constantFrom` picks from a
+list, `.map` transforms and `.filter` drops values:
+
+```ts
+import fc from "fast-check"
+
+interface Job {
+  readonly id: string
+  readonly kind: "email" | "sms" | "push"
+  readonly payload: string
+  readonly attempt: number
+}
+
+export const jobs: fc.Arbitrary<Job> = fc.record({
+  id: fc.string({ minLength: 1 }),
+  kind: fc.constantFrom("email", "sms", "push"),
+  payload: fc.string(),
+  attempt: fc.nat(),
+})
+
+// Derived: a pair (base, cap) where cap >= base, built with map instead of filter.
+export const delays = fc
+  .tuple(fc.integer({ min: 1, max: 1000 }), fc.nat(100_000))
+  .map(([baseMs, extra]) => ({ baseMs, capMs: baseMs + extra }))
+```
+
+Prefer `map` to `filter` for constraints. `filter` throws values away, and a strict filter makes
+generation slow. `fc.string()` produces printable ASCII by default, which already includes quotes,
+spaces and `|`: the characters that break hand-written parsers.
+
+## Shrinking
+
+When a property fails, fast-check does not show you the first failure, which is usually a mess. It
+*shrinks*: it keeps trying smaller inputs that still fail, and reports the smallest one. A backoff
+that forgot the cap fails like this:
+
+```sh
+Property failed after 1 tests
+{ seed: 7, path: "0:1:0:2:2", endOnFailure: true }
+Counterexample: [10,5]
+Shrunk 4 time(s)
+```
+
+The counter-example `[10, 5]` means attempt 10, base 5 ms: `5 * 2^10 = 5120`, just above a 5000 ms
+cap. That is a bug report you can read. Arbitraries built with `map` and `record` shrink for free.
+
+## Properties that pay
+
+"For all inputs the output equals X" is rarely available, or it repeats the implementation. Three
+shapes work again and again:
+
+- **Round trip.** `decode(encode(x))` equals `x`. It finds escaping bugs in any serializer: a `|`
+  separator that appears in a payload, a trimmed space, `0` turned into a default.
+- **Invariant.** A fact about the output that is always true: the delay is between 0 and the cap,
+  a queue never reports a negative length, a parsed port is between 0 and 65535.
+- **Relation between runs.** The delay never decreases as the attempt grows. Check
+  `f(a + 1) >= f(a)`, not the exact values.
+
+A fourth shape, the **model**, compares a real structure with a trivially correct one. Run the same
+random list of commands on Relay's job queue and on a plain array, and require the same
+results:
+
+```ts
+import fc from "fast-check"
+import { expect, test } from "bun:test"
+
+declare class JobQueue {
+  push(id: number): void
+  shift(): number | undefined
+}
+
+type Command = { readonly op: "push"; readonly id: number } | { readonly op: "shift" }
+
+const commands = fc.array(
+  fc.oneof(
+    fc.nat().map((id): Command => ({ op: "push", id })),
+    fc.constant<Command>({ op: "shift" }),
+  ),
+)
+
+test("the queue behaves like an array", () => {
+  fc.assert(
+    fc.property(commands, (list) => {
+      const queue = new JobQueue()
+      const model: number[] = []
+      for (const command of list) {
+        if (command.op === "push") {
+          queue.push(command.id)
+          model.push(command.id)
+        } else {
+          expect(queue.shift()).toBe(model.shift())
+        }
+      }
+    }),
+  )
+})
+```
+
+A failing run shrinks to the shortest command list that shows the difference, often three or four
+commands.
+
+## Seeds and reproducing failures
+
+Every run prints a `seed`. A failure found by random search must be re-runnable, or you cannot fix
+it. Pass the seed and the failing `path` to replay exactly that case:
+
+```ts
+import fc from "fast-check"
+
+declare function property(): fc.IPropertyWithHooks<[number]>
+
+fc.assert(property(), { seed: 7, path: "0:1:0:2:2" })
+```
+
+Once a bug is found, also copy its shrunk counter-example into a plain example test, so it stays
+covered even if the generator changes. Random testing finds the bug; an example keeps it fixed.
+To look for rarer failures, raise the count with `{ numRuns: 1000 }`.
+
+<Aside type="note" title="A flaky property is a bug report">
+If a property fails one run in fifty, it is not flaky: it is finding a real case. Keep the seed,
+shrink, and fix the code or tighten the property. Do not rerun until it is green.
+</Aside>
+
+## Exercise
+
+Local, because it uses `fast-check` (already installed in the site; in your Relay project run
+`bun add -d fast-check`). Copy `schedule.ts` and `codec.ts` unchanged, write your checks in `main.ts`,
+and run `bun test`.
+
+`checkBackoff(impl)` and `checkRoundTrip(codec)` are property tests packaged as functions. The test
+file runs each against the correct code and against broken versions: no cap, a 32-bit overflow at
+large attempts, a delay that wraps back to the base, an overshoot of the cap, a `|`-separated
+format, a decoder that trims whitespace, and `attempt: 0` turned into 1. Hand-picked examples catch
+none of them, so the starter fails.
+
+<Code code={schedule} lang="ts" title="schedule.ts" />
+<Code code={codec} lang="ts" title="codec.ts" />
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- An example test checks inputs you chose. A property states a rule for all inputs and lets `fc.assert` generate them.
+- `fc.record`, `fc.constantFrom`, `fc.string`, `fc.nat` and `fc.integer` build Relay data. Use `map` for constraints, `filter` sparingly.
+- Shrinking turns a failure into a minimal counter-example you can read.
+- Good properties: round trips, invariants, relations between runs, and a model to compare against.
+- Keep the `seed` of a failure, replay it, then freeze the shrunk case as an example test.
+
+## Further reading
+
+- [fast-check: Properties](https://fast-check.dev/docs/core-blocks/properties/): fc.property, fc.assert and preconditions.
+- [fast-check: Arbitraries](https://fast-check.dev/docs/core-blocks/arbitraries/): the generators you build inputs from.
+- [fast-check: Getting started](https://fast-check.dev/docs/introduction/getting-started/): a first property and how failures shrink.
+
+<ModuleProgress module="testing" title="T · Testing" current="testing/properties" />

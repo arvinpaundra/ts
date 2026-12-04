@@ -1,0 +1,207 @@
+---
+title: "cgroups v2 limits by writing files"
+description: "Limit a tsbox container's memory, CPU and process count by writing small files, with a pure planner and an injected filesystem."
+sidebar:
+  label: "5 · cgroups v2 limits by writing files"
+  order: 5
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-05-cgroups/main.starter.ts?raw"
+import tests from "../../../exercises/os-05-cgroups/main.test.ts?raw"
+
+Relay's job runner once ran an image-resize job that read a 40 MB upload into memory 30 times in parallel. The box
+had no limit on it, so the kernel's OOM killer picked a victim, and the victim was the database next to it. A
+container CLI has to say "this process may use 256 MB, half a CPU and 64 processes", and make the kernel enforce it.
+`--memory 256m` on the command line is only a wish until something writes it where the kernel reads it.
+
+On Linux that place is the cgroup filesystem, and writing to it is plain file I/O. This lesson follows
+[functional core, imperative shell](/m6/pure-functions/) again: a pure function decides which files get which text,
+a pure parser reads what the kernel reports back, and a thin shell does the writes through a port. The tests need no
+Linux, because they never touch a real cgroup.
+
+## The cgroup v2 tree
+
+A cgroup is a directory under `/sys/fs/cgroup`. Making a directory makes a group, and the files the kernel puts in
+it are the controls. Every process belongs to exactly one group, and a group's limits apply to the sum of everything
+in it and below it.
+
+```sh
+/sys/fs/cgroup/
+  user.slice/
+    user-1000.slice/
+      user@1000.service/        <- systemd hands this subtree to user 1000
+        tsbox-web/              <- tsbox makes one group per container
+          cgroup.procs          write a pid here to move that process into the group
+          memory.max            hard memory limit in bytes, or "max"
+          memory.swap.max       swap limit in bytes
+          memory.current        what the group uses now (read only)
+          memory.events         counters, including oom_kill (read only)
+          cpu.max               "<quota> <period>" in microseconds, or "max <period>"
+          pids.max              most processes and threads, or "max"
+```
+
+Rootless tsbox cannot write to `/sys/fs/cgroup` directly, because it is not root. systemd solves this with
+*delegation*: it gives the whole `user@1000.service` subtree to user 1000, and the user may create groups there and
+write their files. The controllers (`memory`, `cpu`, `pids`) must also be switched on for that subtree. Which controllers
+systemd delegates depends on its version and configuration (`cpu` is often not delegated by default). `cat` the subtree's `cgroup.controllers` to see what you were given. If a controller is missing, tsbox cannot
+enforce that limit, and it must say so (lesson 8 returns to this).
+
+## The three limits
+
+- `memory.max` is a byte count. Past it, the kernel reclaims memory from the group, and when that fails it kills a
+  process in the group (the OOM kill). Write `memory.swap.max` as `0` too. Without it, a "256 MB" container swaps
+  to disk and the limit is soft in practice.
+- `cpu.max` is `"<quota> <period>"`, both in microseconds. In every 100000 µs period the group may run for
+  `quota` µs of CPU time. `50000 100000` is half a CPU. `max 100000` means no limit. Keep the quota at 1000 µs (1 ms) or more:
+  the kernel rejects very small quotas, though the cgroup-v2 document does not state the exact minimum.
+- `pids.max` caps processes and threads together. It is what stops a fork bomb.
+
+Each file is written as one short string. That is why the planner can be a plain function from limits to a list of
+`{ file, value }` pairs:
+
+```ts
+interface CgroupWrite {
+  readonly file: string
+  readonly value: string
+}
+
+const writes: readonly CgroupWrite[] = [
+  { file: "memory.max", value: "268435456" },
+  { file: "memory.swap.max", value: "0" },
+  { file: "cpu.max", value: "50000 100000" },
+  { file: "pids.max", value: "64" },
+]
+```
+
+The planner is also where bad numbers must be caught. The kernel does reject `-5` for `memory.max`, but the error
+arrives as `EINVAL` from a `write` call, far from the flag that caused it. A planner that returns a
+[`Result`](/m3/generics/) fails with `memoryBytes must be a positive integer` before anything is written.
+
+## Reading back what the kernel says
+
+The state files are text too, and parsing them is the same job as parsing a webhook body
+([parse, don't validate](/m2/parsing/)): the input is a string you do not control, and the output should be a
+typed value or an error that names the problem.
+
+```ts
+interface MemoryEvents {
+  readonly oom: number
+  readonly oomKill: number
+}
+
+function parseCounters(text: string): ReadonlyMap<string, number> {
+  const counters = new Map<string, number>()
+  for (const line of text.split("\n")) {
+    const [key, value] = line.split(" ")
+    if (key !== undefined && value !== undefined) counters.set(key, Number(value))
+  }
+  return counters
+}
+
+const counters = parseCounters("low 0\nhigh 0\nmax 31\noom 1\noom_kill 1\n")
+const events: MemoryEvents = { oom: counters.get("oom") ?? 0, oomKill: counters.get("oom_kill") ?? 0 }
+```
+
+`memory.events` is `key value` per line. A key the kernel adds in a later version must not break an old tsbox, so
+unknown keys are ignored, and a missing key counts as 0. A line that is present but malformed is an error. The number
+that matters is `oom_kill`: it is how tsbox knows a container exited with 137 because it hit its limit, and not
+because someone sent `SIGKILL`. `tsbox ps` can then print `OOMKilled` instead of a bare exit code.
+
+## An fs port for the shell
+
+The writes happen through a port with three methods. The real adapter is a few lines of `node:fs/promises`:
+
+```ts
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+
+interface FsPort {
+  mkdir(path: string): Promise<void>
+  write(path: string, text: string): Promise<void>
+  read(path: string): Promise<string>
+}
+
+const nodeFs: FsPort = {
+  async mkdir(path) {
+    await mkdir(path, { recursive: true })
+  },
+  write: (path, text) => writeFile(path, text),
+  read: (path) => readFile(path, "utf8"),
+}
+```
+
+`applyLimits(dir, writes, fs)` creates the directory and writes in order, and it stops at the first refusal. The order
+matters twice. A limit written after the process is already inside the group lets it allocate in the gap, so the
+limits come first and the `cgroup.procs` write comes last. And a refused write must stop everything: a `cpu.max` write
+fails when the `cpu` controller was not delegated (the file does not exist, so the error is `ENOENT`), and continuing would start a container the caller thinks
+is limited when it is not. The first draft in the exercise ignored the rejection, and that is the bug it is named for.
+
+A test supplies the same port backed by a `Map`, records every call, and can be told to refuse one file. Nothing
+touches the disk, which is the same idea as the fakes in [fakes over monkey-patching](/testing/fakes/).
+
+## Run it for real
+
+This part needs Linux with cgroups v2, so run it inside the Linux VM, not on macOS:
+
+```sh
+podman machine ssh
+cat /proc/self/cgroup
+cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+```
+
+The first line prints `0::/...`, which says you are on cgroups v2. The second lists the delegated controllers. You
+want `memory`, `cpu` and `pids` in it. Now do by hand what `applyLimits` does, and watch the OOM kill:
+
+```sh
+cg=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/tsbox-demo
+mkdir "$cg"
+echo 67108864 > "$cg/memory.max"
+echo 0 > "$cg/memory.swap.max"
+echo "50000 100000" > "$cg/cpu.max"
+echo 64 > "$cg/pids.max"
+sh -c 'echo $$ > "$1/cgroup.procs"; exec bun -e "const keep = []; for (;;) keep.push(new Uint8Array(1 << 20).fill(1))"' sh "$cg"
+echo "exit code: $?"
+cat "$cg/memory.events"
+rmdir "$cg"
+```
+
+The `cgroup.procs` write needs write access to that file in the common ancestor of the source and target groups. A shell
+in an ssh session sits in `session-N.scope` under `user-1000.slice`, which is root-owned, so the write can fail with
+`EACCES`. If it does, run the `sh -c` line through `systemd-run --user --scope`, or from a process already inside
+`user@1000.service`.
+
+Expect exit code 137 and `oom_kill 1`. If the `echo ... > memory.max` line says "No such file or directory", the
+`memory` controller is not enabled for that subtree, and the fix is on the systemd side, not in tsbox.
+
+<Aside type="caution" title="Linux only">
+macOS has no cgroups. The exercise runs there because only the planner, the parsers and the port are tested, never a
+real group. On macOS the process-only driver in lesson 8 cannot enforce limits and has to say so.
+</Aside>
+
+## Exercise
+
+Local, because the tests use the real `bun:test` API. Copy `main.starter.ts` into the Relay project from
+[tooling](/m1/tooling/) as `main.ts`, with the test file next to it, and run `bun test`.
+
+The starter writes raw numbers (`cpu.max` without a period, no swap limit), lets bad values through, reads
+`memory.events` carelessly (`oom_kill` is wrong), and `applyLimits` fires its writes without waiting and without
+reporting a refusal. The tests check exact files and values, every error message, and that the write order and the
+stop-at-first-failure behaviour hold against an in-memory fake.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- A cgroup is a directory, and a limit is one short string written to one file. Rootless tsbox works inside the
+  subtree systemd delegates.
+- `memory.max` plus `memory.swap.max` 0, `cpu.max` as `quota period`, `pids.max`: plan them as data with a function that returns a `Result`.
+- Parse `memory.events` into numbers, ignore unknown keys, and use `oom_kill` to tell an OOM kill from a signal.
+- Write the limits first and `cgroup.procs` last, stop at the first refused write, and never start a container whose limits failed.
+- Inject the filesystem so the whole thing is tested without Linux.
+
+## Further reading
+
+- [Control Group v2 (Linux kernel)](https://docs.kernel.org/admin-guide/cgroup-v2.html): controllers, delegation and the memory, cpu and pids files.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/cgroups" />

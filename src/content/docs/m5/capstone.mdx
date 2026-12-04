@@ -1,0 +1,164 @@
+---
+title: "Capstone: Relay's worker"
+description: "Build the worker loop: ports for dependencies, typed errors, resources released with await using, and a prompt stop on abort."
+sidebar:
+  label: "7 · Capstone: Relay's worker"
+  order: 7
+---
+import { Aside } from "@astrojs/starlight/components"
+import Playground from "../../../components/Playground.astro"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/m5-07-capstone/main.starter.ts?raw"
+import tests from "../../../exercises/m5-07-capstone/main.test.ts?raw"
+
+Relay's worker is the part that runs all day. It takes a job from the queue, tells the notifier about it,
+records the outcome and acknowledges the job. When the deploy script sends SIGTERM it must stop
+quickly, and it must not leave a lease held or a store connection open, or the next worker cannot
+start for a minute.
+
+This lesson joins the module into that loop. `runWorker(deps, signal)` is one function. Its
+signature says what it needs, what can fail, and how to stop it.
+
+## What the worker does
+
+1. If the signal is already aborted, return at once. Nothing is acquired.
+2. Acquire the lease, then open the store connection. Both are released when the function exits, in
+   reverse order, whatever the reason.
+3. Before each job, check the signal. Take a job. `null` means the queue is closed or the wait was
+   interrupted, so stop.
+4. Handle the job. Success is saved as `done` and acknowledged. A bad payload is saved as
+   `invalid` and acknowledged, because it will never get better. A failed notification is saved and
+   not acknowledged, so the queue delivers it again.
+5. A failing queue is fatal. Return the error. The resources still close.
+
+## How the pieces fit
+
+- [Lesson 1](/m5/dependencies/): `WorkerDeps` is the intersection of six ports. The test passes a
+  fake for each, and removing one is a compile error you can see in the test file.
+- [Lesson 2](/m5/error-unions/): `handleJob` returns `InvalidPayload | NotifyFailed`. `takeJob` and
+  `ackJob` turn a thrown queue error into a `QueueUnavailable` value, once, at the edge.
+  `runWorker` returns `Result<Summary, QueueUnavailable>`: the only failure that stops the worker.
+- [Lesson 3](/m5/using/): `await using` on the lease and the connection. Disposal runs on
+  `return`, on `break` and on `throw`, in reverse order of declaration.
+- [Lesson 4](/m5/cancellation/): the same `signal` goes to `take` and to `send`, and the loop checks
+  `signal.aborted` between jobs. A job in progress finishes. A job is never half done.
+
+## The shape of the function
+
+```ts
+interface Lease extends AsyncDisposable {
+  readonly name: string
+}
+interface StoreConn extends AsyncDisposable {
+  save(jobId: string, outcome: string, at: number): Promise<void>
+}
+interface LeasePort {
+  readonly leases: { acquire(name: string): Promise<Lease> }
+}
+interface StorePort {
+  readonly store: { open(): Promise<StoreConn> }
+}
+
+async function runWorker(deps: LeasePort & StorePort, signal: AbortSignal): Promise<number> {
+  if (signal.aborted) return 0
+  await using _lease = await deps.leases.acquire("worker")
+  await using conn = await deps.store.open()
+  await conn.save("start", "ok", 0)
+  return 1
+}
+```
+
+If `deps.store.open()` throws, the lease is still released, because it was already declared.
+If `conn.save` throws, both are released, connection first. No `try`/`finally` is needed, and none
+can be forgotten.
+
+## Testing with an event log
+
+Every fake appends a line to one shared array. The test then compares the whole log with the
+order you expect:
+
+```ts
+const log: string[] = []
+
+const lease = {
+  name: "worker",
+  async [Symbol.asyncDispose]() {
+    log.push("lease release")
+  },
+}
+
+async function run() {
+  await using _lease = lease
+  log.push("work")
+}
+
+await run()
+// log is now ["work", "lease release"]
+```
+
+A single `toEqual` on the log checks order, completeness and cleanup together. To stop the loop,
+a test creates an `AbortController`, starts the worker, and calls `abort()`. A fake `take` that
+waits on the signal returns `null` at that moment. No test sleeps, so the whole file runs in
+milliseconds.
+
+## Exercise
+
+The starter gives you the ports, `handleJob`, `takeJob` and `ackJob`. Its `runWorker` handles a
+single job, holds no resources, and ignores the outcome. You write the loop, the `await using`
+lines and the three outcomes. The rules at the top state the exact log lines and saved outcomes.
+
+<Playground id="m5-07-capstone" title="Capstone · Relay's worker" file="src/worker.ts" code={starter} tests={tests} />
+
+<Aside type="note" title="Why is the ack not inside handleJob?">
+Which jobs to acknowledge is a policy of the worker, not of the handler. A notification that failed
+must stay in the queue, and a payload that is invalid must leave it. If `handleJob` acknowledged,
+the handler would need to know the queue's redelivery rules and its error type would grow
+`QueueUnavailable`. Keeping it out leaves the handler small and testable with one port.
+</Aside>
+
+## Run it locally
+
+In the Relay project, the composition root builds the real deps once and starts the worker with a
+signal tied to the process:
+
+```ts title="src/main.ts"
+interface Job {
+  readonly id: string
+}
+interface Lease extends AsyncDisposable {
+  readonly name: string
+}
+interface WorkerDeps {
+  readonly queue: { take(signal: AbortSignal): Promise<Job | null> }
+  readonly leases: { acquire(name: string): Promise<Lease> }
+}
+
+declare function runWorker(deps: WorkerDeps, signal: AbortSignal): Promise<{ ok: boolean }>
+declare const deps: WorkerDeps
+
+const controller = new AbortController()
+process.on("SIGTERM", () => controller.abort(new Error("SIGTERM")))
+process.on("SIGINT", () => controller.abort(new Error("SIGINT")))
+
+const result = await runWorker(deps, controller.signal)
+process.exit(result.ok ? 0 : 1)
+```
+
+Replace the `declare`s with imports of your own `runWorker` and a deps object backed by a real queue,
+database and notifier. The process exits with a non-zero code only when the queue itself failed.
+
+## Recap
+
+- `WorkerDeps` is the intersection of the ports `runWorker` uses. A missing port is a compile error.
+- Errors from each layer are values. Per-job failures are recorded and the loop continues. Only a queue failure stops the worker.
+- `await using` releases the lease and the connection in reverse order on every exit path.
+- The same `AbortSignal` reaches `take` and `send`. The loop checks it between jobs, so a job is finished, never abandoned.
+- Tests use fakes and one event log. They assert order and cleanup without any waiting.
+
+## Further reading
+
+- [TypeScript 5.2](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-2.html): `using` and `await using`.
+- [AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal): `timeout()`, `throwIfAborted()` and the abort event.
+- [strictFunctionTypes](https://www.typescriptlang.org/tsconfig/#strictFunctionTypes): what the flag checks, and why methods stay bivariant.
+
+<ModuleProgress module="m5" title="M5 · Architecture with types" current="m5/capstone" />

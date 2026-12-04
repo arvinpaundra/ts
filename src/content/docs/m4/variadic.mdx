@@ -1,0 +1,156 @@
+---
+title: "Variadic tuple types"
+description: "Spread tuple types inside tuple types to fix arguments, add parameters and keep every argument list typed."
+sidebar:
+  label: "7 · Variadic tuple types"
+  order: 7
+---
+import { Aside } from "@astrojs/starlight/components"
+import Playground from "../../../components/Playground.astro"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/m4-07-variadic/main.starter.ts?raw"
+import tests from "../../../exercises/m4-07-variadic/main.test.ts?raw"
+
+Relay's handlers have different argument lists: `(source, body)` for a webhook, `(jobId, attempt)`
+for a retry. Two helpers are needed for all of them. One fixes the first arguments, so
+`onGithub = partial(handleWebhook, "github")`. The other adds a request context in front, for
+logging. In [M3's higher-order lesson](/m3/higher-order/) a helper like this took `(...args: any[])`, and the
+types were lost.
+
+A function's parameters are a tuple type. **Variadic tuple types** let you spread one tuple inside
+another, so the helper can say "the first part, then the rest" and keep each element's type.
+
+## Spreading tuples
+
+In a tuple type, `...T` spreads another tuple type `T` in place:
+
+```ts
+type Concat<A extends readonly unknown[], B extends readonly unknown[]> = [...A, ...B]
+
+type A = Concat<[string], [number, boolean]> // [string, number, boolean]
+type B = Concat<[], [number]> // [number]
+```
+
+The constraint `readonly unknown[]` says "any tuple or array". Without it, `...A` is not allowed,
+because the compiler needs to know `A` can be spread.
+
+## Taking a tuple apart
+
+`infer` works inside a tuple pattern, the same way it did for strings in
+[lesson 4](/m4/template-literals/):
+
+```ts
+type Tail<T extends readonly unknown[]> = T extends readonly [unknown, ...infer Rest] ? Rest : []
+type Head<T extends readonly unknown[]> = T extends readonly [infer First, ...unknown[]] ? First : never
+
+type A = Tail<[string, number, boolean]> // [number, boolean]
+type B = Head<[string, number, boolean]> // string
+type C = Tail<[]> // []
+```
+
+`Tail` of an empty tuple does not match the pattern, so the false branch gives `[]`.
+
+## Labeled elements
+
+Tuple elements can have names. They do not change the type, but editors show them in signature
+hints:
+
+```ts
+type WebhookArgs = [source: string, body: string]
+type RetryArgs = [jobId: string, attempt: number]
+
+declare function dispatch(...args: WebhookArgs): void
+dispatch("github", "{}")
+```
+
+Hovering `dispatch` shows `(source: string, body: string)` instead of `(args_0: string, args_1: string)`.
+Use labels on any tuple that is a parameter list.
+
+## partial: fix the first arguments
+
+`partial(fn, ...first)` should return a function that takes the rest of `fn`'s parameters. The
+parameters are `[...A, ...B]`, where `A` is what `first` provides and `B` is what remains:
+
+```ts
+function partial<A extends unknown[], B extends unknown[], R>(
+  fn: (...args: [...A, ...B]) => R,
+  ...first: A
+): (...rest: B) => R {
+  return (...rest) => fn(...first, ...rest)
+}
+
+const record = (source: string, attempt: number, retried: boolean): string =>
+  `${source}:${attempt}:${retried}`
+
+const fromGithub = partial(record, "github")
+// (rest_0: number, rest_1: boolean) => string
+
+fromGithub(2, true)
+// @ts-expect-error: attempt must be a number
+fromGithub("2", true)
+// @ts-expect-error: the boolean is missing
+fromGithub(2)
+```
+
+The compiler infers `A` from the extra arguments, `["github"]`, and then `B` is what is left of
+`fn`'s parameters. This is the case where the old `any[]` version lost everything: nothing said
+which arguments were fixed, so nothing could say which were left.
+
+## withContext: add a parameter
+
+The second helper wraps a handler so callers pass a context first. The context is used by a
+logging hook, and the handler itself does not see it:
+
+```ts
+function withContext<Ctx, Args extends unknown[], R>(
+  fn: (...args: Args) => R,
+  onCall: (ctx: Ctx) => void,
+): (ctx: Ctx, ...args: Args) => R {
+  return (ctx, ...args) => {
+    onCall(ctx)
+    return fn(...args)
+  }
+}
+
+const queued = (jobId: string, attempt: number): number => jobId.length + attempt
+
+const traced = withContext(queued, (ctx: { requestId: string }) => console.log(ctx.requestId))
+// (ctx: { requestId: string }, jobId: string, attempt: number) => number
+
+traced({ requestId: "r1" }, "j1", 2)
+// @ts-expect-error: the context comes first
+traced("j1", 2)
+```
+
+The return type `(ctx: Ctx, ...args: Args) => R` is `[ctx: Ctx, ...Args]` written in parameter
+form. Each wrapped handler keeps its own argument list, so a bug that swaps `jobId` and `attempt`
+is still a compile error.
+
+<Aside type="caution" title="When not to use this">
+A variadic helper is worth it when many functions with different signatures share a wrapper. For
+one function, write the wrapper out by hand: its signature is shorter than the generics. Hovers on
+helpers with several tuple parameters show unreadable types such as `[...A, ...B]`, so name the
+tuples you expose.
+</Aside>
+
+## Exercise
+
+The starter's `Concat` and `Tail` give `unknown[]`, and `partial` and `withContext` accept
+anything. Write the tuple types and the generic signatures so the tests' inferred types match.
+
+<Playground id="m4-07-variadic" title="Exercise · Variadic helpers" file="src/args.ts" code={starter} tests={tests} />
+
+## Recap
+
+- A function's parameters are a tuple. `[...A, ...B]` joins two tuples and keeps every element's type.
+- Spreading needs the constraint `readonly unknown[]`.
+- `T extends readonly [unknown, ...infer Rest]` takes a tuple apart, as `infer` did for strings.
+- `partial` splits `fn`'s parameters into `[...A, ...B]`. The extra arguments give `A`, the result takes `B`.
+- A wrapper that adds a parameter returns `(ctx: Ctx, ...args: Args) => R`. Label tuple elements
+  so hovers stay readable.
+
+## Further reading
+
+- [TypeScript 4.0](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-0.html): where variadic tuple types came in.
+
+<ModuleProgress module="m4" title="M4 · Type-level programming" current="m4/variadic" />

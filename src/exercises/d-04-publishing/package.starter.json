@@ -1,0 +1,16 @@
+{
+  "name": "@relay/client",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./src/main.js",
+  "exports": {
+    ".": {
+      "default": "./dist/main.js",
+      "types": "./dist/types/main.d.ts"
+    },
+    "./errors": "./dist/errors.js"
+  },
+  "scripts": {
+    "build": "bun build main.ts errors.ts --outdir dist --target node"
+  }
+}

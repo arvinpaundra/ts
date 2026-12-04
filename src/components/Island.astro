@@ -1,0 +1,8 @@
+---
+// Host for an Effect UI component. src/ui/mount.ts finds it by data-ui and mounts the component with data-props.
+import type { MountName } from "../ui/mount.ts"
+interface Props { name: MountName; props?: unknown }
+const { name, props = {} } = Astro.props
+---
+<div class="not-content ui-island" data-ui={name} data-props={JSON.stringify(props)}></div>
+<script>import "../ui/mount.ts"</script>

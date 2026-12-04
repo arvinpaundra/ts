@@ -1,0 +1,27 @@
+---
+title: "M1 · Foundations"
+description: "Relay starts as a process that must refuse to boot with bad config."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay starts as a process that must refuse to boot with bad config. You build its typed config loader: read `process.env` and CLI args, reject bad input, and get a precise type for everything that passed.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Tooling: Bun, `tsc`, and the strict `tsconfig` flags that matter](/m1/tooling/) |
+| 2 | [Primitives, literal types, `as const` and `satisfies`](/m1/literals/) |
+| 3 | [Arrays, tuples and `readonly`](/m1/arrays/) |
+| 4 | [Object types, optional fields and `exactOptionalPropertyTypes`](/m1/objects/) |
+| 5 | [Unions and intersections](/m1/unions/) |
+| 6 | [Narrowing: `typeof`, `in`, `instanceof`, equality, predicates, assertions](/m1/narrowing/) |
+| 7 | [Functions: optional and rest parameters, overloads, `this`](/m1/functions/) |
+| 8 | [`type` vs `interface`](/m1/type-vs-interface/) |
+| 9 | [Enums vs `as const` objects](/m1/enums/) |
+| 10 | [`any` vs `unknown` vs `never`](/m1/unknown/) |
+| 11 | [ES modules, `import type`, `verbatimModuleSyntax`, and the capstone](/m1/modules/) |

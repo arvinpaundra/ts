@@ -1,0 +1,7 @@
+---
+// An editable, type-checked, runnable file. `code` and `tests` are usually ?raw imports of exercise files.
+import Island from "./Island.astro"
+interface Props { id: string; title: string; file: string; code: string; tests?: string }
+const { id, title, file, code, tests } = Astro.props
+---
+<Island name="playground" props={{ id, title, file, code, tests: tests ?? null }} />

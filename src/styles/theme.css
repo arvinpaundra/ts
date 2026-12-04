@@ -1,0 +1,109 @@
+/* Effect docs dark (effect.website): zinc neutrals, near-white primary, Inter + JetBrains Mono, 8px radius.
+   Tokens taken from the site's own CSS (shadcn-style zinc scale). */
+
+:root {
+  --bg: #09090b;          /* zinc-950  background */
+  --chrome: #09090b;      /* header and sidebar share the page background */
+  --card: #18181b;        /* zinc-900  cards, panels */
+  --code-bg: #18181b;     /* code sits on the card color */
+  --border: #27272a;      /* zinc-800 */
+  --border-strong: #3f3f46; /* zinc-700 */
+  --hover: #27272a;       /* zinc-800  muted / secondary */
+  --muted: #9f9fa9;       /* zinc-400  muted foreground */
+  --fg: #fafafa;          /* zinc-50 */
+  --accent: #fafafa;      /* primary is near-white, as on effect.website */
+  --surface: var(--card);
+  --radius: 8px;
+
+  /* Effect channels, from the colors Effect's docs use for the Effect type */
+  --ch-a: #34d399; /* emerald-400 success */
+  --ch-e: #f87171; /* red-400 error */
+  --ch-r: #60a5fa; /* blue-400 requirements */
+
+  /* Starlight mapping */
+  --sl-font: "Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif;
+  --sl-font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, monospace;
+  --sl-text-base: 0.9375rem;  /* 15px body */
+  --sl-line-height: 1.7;
+  --sl-color-black: var(--bg);
+  --sl-color-bg: var(--bg);
+  --sl-color-bg-nav: var(--bg);
+  --sl-color-bg-sidebar: var(--bg);
+  --sl-color-bg-inline-code: var(--card);
+  --sl-color-hairline-light: var(--border);
+  --sl-color-hairline: var(--border);
+  --sl-color-hairline-shade: var(--border);
+  --sl-color-white: var(--fg);
+  --sl-color-gray-1: #e4e4e7; /* zinc-200 */
+  --sl-color-gray-2: #d4d4d8; /* zinc-300 */
+  --sl-color-gray-3: var(--muted);
+  --sl-color-gray-4: #71717b; /* zinc-500 */
+  --sl-color-gray-5: var(--border-strong);
+  --sl-color-gray-6: var(--card);
+  --sl-color-text: #d4d4d8;
+  --sl-color-text-accent: var(--fg);
+  --sl-color-accent-low: var(--hover);
+  --sl-color-accent: var(--fg);
+  --sl-color-accent-high: #ffffff;
+
+  /* Type scale (about 1.25× per step) */
+  --sl-text-h1: 2rem;
+  --sl-text-h2: 1.5rem;
+  --sl-text-h3: 1.2rem;
+  --sl-text-h4: 1rem;
+  --sl-text-h5: 0.9375rem;
+  --sl-text-h6: 0.9375rem;
+}
+
+.ch-a { color: var(--ch-a); }
+.ch-e { color: var(--ch-e); }
+.ch-r { color: var(--ch-r); }
+
+.sl-markdown-content :is(h1, h2, h3, h4) { font-weight: 600; letter-spacing: -0.02em; color: var(--fg); }
+h1#_top { font-weight: 700; letter-spacing: -0.03em; }
+
+/* Links: white with an underline, like effect.website */
+.sl-markdown-content a:not(.not-content a) { color: var(--fg); text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; }
+.sl-markdown-content a:not(.not-content a):hover { text-decoration-color: var(--fg); }
+
+/* Inline code: small mono chip */
+.sl-markdown-content :not(pre) > code { border: 1px solid var(--border); border-radius: 4px; padding: 0.1em 0.35em; font-size: 0.85em; }
+
+/* Anchor icon: smaller than the text, shown on hover or focus */
+.sl-markdown-content .sl-heading-wrapper { --sl-anchor-icon-size: 0.6em; --sl-anchor-icon-gap: 0.4em; }
+.sl-anchor-link { color: var(--muted); opacity: 0; transition: opacity 0.15s; }
+.sl-heading-wrapper:hover .sl-anchor-link, .sl-anchor-link:focus-visible { opacity: 1; }
+
+/* Sidebar: section label (muted, small) > module (medium) > lesson (regular); current = filled row */
+.sidebar-content .top-level > li > details > summary .large { font-size: 0.75rem; font-weight: 500; color: var(--muted); }
+.sidebar-content ul ul .large { font-size: var(--sl-text-sm); font-weight: 500; color: var(--sl-color-gray-1); }
+.sidebar-content a { font-size: var(--sl-text-sm); color: var(--muted); border-radius: 6px; }
+.sidebar-content a:hover { color: var(--fg); }
+.sidebar-content a[aria-current="page"] { background: var(--hover); color: var(--fg); font-weight: 500; }
+.sidebar-content .caret { width: 0.9rem; height: 0.9rem; }
+
+.site-title { font-size: 1.05rem; font-weight: 600; color: var(--fg); }
+starlight-toc h2, mobile-starlight-toc h2 { font-size: var(--sl-text-sm); font-weight: 500; color: var(--fg); }
+starlight-toc a { color: var(--muted); }
+starlight-toc a[aria-current="true"] { color: var(--fg); }
+
+/* Asides: card with a colored left edge */
+.starlight-aside { background: var(--card); border: 1px solid var(--border); border-left: 3px solid var(--muted); border-radius: var(--radius); }
+.starlight-aside__title { color: var(--fg); }
+.starlight-aside--tip { border-left-color: var(--ch-a); }
+.starlight-aside--caution { border-left-color: #fbbf24; }
+.starlight-aside--danger { border-left-color: var(--ch-e); }
+
+/* Learners should see the real characters: `=>` not ⇒ */
+code, pre, .expressive-code, .ex-code { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+/* Effect's focus ring is its emerald brand; the only place it appears */
+:focus-visible { outline: 2px solid #00d492; outline-offset: 2px; }
+
+.pagination-links a {
+  padding: 0.5rem 0.75rem;
+  font-size: var(--sl-text-xs);
+}
+.pagination-links .link-title {
+  font-size: var(--sl-text-base);
+}

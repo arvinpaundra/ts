@@ -1,0 +1,22 @@
+{
+  // Same options as the browser playground (src/ui/playground/monaco-setup.ts), so a solution that
+  // passes here also passes there. Starters are excluded: they are meant to fail.
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "noEmit": true,
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "skipLibCheck": true,
+    "types": ["bun"]
+  },
+  "include": ["**/*.ts"],
+  "exclude": ["**/*.starter.ts", "**/*.starter.d.ts"]
+}

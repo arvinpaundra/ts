@@ -1,0 +1,180 @@
+---
+title: "Augmenting third-party types"
+description: "Extend a real package's types: a custom bun:test matcher with expect.extend, a typed Bun.Env, and the pitfalls that make an augmentation do nothing."
+sidebar:
+  label: "3 · Augmenting third-party types"
+  order: 3
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import main from "../../../exercises/d-03-augmenting/main.starter.ts?raw"
+import usage from "../../../exercises/d-03-augmenting/usage.ts?raw"
+import tests from "../../../exercises/d-03-augmenting/main.test.ts?raw"
+
+Relay's tests check job ids in a dozen places, and each one repeats the pattern:
+`expect(/^job_[0-9a-z]{6,}$/.test(id)).toBe(true)`. When it fails, the message is "expected true, received false",
+and it does not say which id was wrong or what an id should look like. A custom matcher fixes both:
+`expect(id).toBeValidJobId()`.
+
+A matcher has two halves. At runtime, `expect.extend` registers it. For the types, you extend `bun:test`'s own
+interfaces. [M4](/m4/augmentation/) covered how `declare module` reopens an interface. This lesson uses it on a
+real package, and covers what goes wrong when it does nothing.
+
+## The runtime half: `expect.extend`
+
+`expect.extend` takes an object of matchers. Each is a function that receives the actual value, then the
+arguments of the call, and returns `{ pass, message }`:
+
+```ts
+import { expect } from "bun:test"
+
+const JOB_ID = /^job_[0-9a-z]{6,}$/
+
+expect.extend({
+  toBeValidJobId(received: unknown) {
+    const pass = typeof received === "string" && JOB_ID.test(received)
+    return {
+      pass,
+      message: () => (pass ? `expected ${String(received)} not to be a valid job id` : `expected ${String(received)} to be a valid job id`)
+    }
+  }
+})
+```
+
+`pass` says whether the value matched. With `.not`, Bun inverts it, so `message` must describe the failure for
+the case the user wrote: when `pass` is true, the failure is "it matched, and should not have". That is why the
+function builds both messages. `received` is `unknown` because a matcher can be called on anything, so it
+checks `typeof` itself.
+
+At this point the test runs, and `tsc` rejects it: `Property 'toBeValidJobId' does not exist on type 'Matchers<string>'`.
+
+## The type half: merge into `Matchers`
+
+`bun:test` exports `Matchers<T>`, the type of what `expect(value)` returns, and `AsymmetricMatchers`, the type
+of what `expect.<name>()` returns, used inside `toEqual`. (The names are in
+`node_modules/bun-types/test.d.ts`, and lesson 5 shows how to find such things.) Merge your matcher into both:
+
+```ts
+import { expect } from "bun:test"
+
+declare module "bun:test" {
+  interface Matchers<T> {
+    toBeValidJobId(): void
+  }
+  interface AsymmetricMatchers {
+    toBeValidJobId(): AsymmetricMatcher
+  }
+}
+
+export function check(id: string): void {
+  expect(id).toBeValidJobId()
+  expect(id).not.toBeValidJobId()
+  expect({ id }).toEqual({ id: expect.toBeValidJobId() })
+}
+```
+
+Three details:
+
+- Write the type parameters as the original does. Bun declares `Matchers<T = unknown>`, and `Matchers<T>` is
+  accepted. Adding a second parameter is an error: `All declarations of 'Matchers' must have identical type parameters`.
+- The signature describes the call site, not the function you passed to `expect.extend`. The matcher
+  receives `received` first, but the caller writes `toBeValidJobId()`, so the augmentation has no parameters.
+  A call such as `toBeValidJobId("job")` is now a type error.
+- The asymmetric form returns `AsymmetricMatcher`, the type Bun uses for `expect.any()` and friends. With `void`, it
+  can't be passed to `toEqual` as a value.
+
+Nothing connects the two halves. If you add a matcher and forget the declaration, `tsc` complains. If you declare
+one and forget `expect.extend`, `tsc` is happy and the test dies with `toBeValidJobId is not a function`.
+
+## Typing the environment: `Bun.Env`
+
+Lesson 1 extended `NodeJS.ProcessEnv` from a script. In a module, extend the interface Bun's own types use, `Env`
+in the `"bun"` module. It reaches `process.env` and `Bun.env`:
+
+```ts
+export {}
+
+declare module "bun" {
+  interface Env {
+    RELAY_JOB_PREFIX?: string
+  }
+}
+
+export const prefix: string = process.env.RELAY_JOB_PREFIX ?? Bun.env.RELAY_JOB_PREFIX ?? "job"
+```
+
+## Where to put it
+
+Put the matcher and its declaration in one file, `test/matchers.ts`, so they can't drift apart. Tell Bun to load
+it before every test file, in `bunfig.toml`:
+
+```toml
+[test]
+preload = ["./test/matchers.ts"]
+```
+
+Without `preload`, a test file only has the matcher if it happens to import `matchers.ts`. With it, all test files do.
+The `tsc` half needs its own step: the file must be in the program.
+
+## Pitfalls
+
+**The file must be a module.** A `.ts` or `.d.ts` file without a top-level `import` or `export` is a script, and
+`declare module "x"` in a script declares a new ambient module. For a package with real types, that
+declaration replaces the package's types for the whole program:
+
+```typescript title="relay-augment.d.ts (no import or export)"
+declare module "fast-check" {
+  interface Zed {
+    z: 1
+  }
+}
+```
+
+With this file in the program, `import fc from "fast-check"` still resolves, but `fc.integer` is gone:
+`Property 'integer' does not exist on type 'typeof import("fast-check")'`. `bun:test` happens to survive this, because
+`bun-types` also declares it as an ambient module, so the two merge. Do not rely on that, and add `export {}` or an
+import every time.
+
+**The augmentation must be in the program.** TypeScript only reads files it was told about, through `include`, `files`
+or an import chain. If the file with `declare module "bun:test"` isn't one of them, the matcher is unknown in the
+tests, even though it runs:
+
+```text
+a.test.ts(2,11): error TS2551: Property 'toBeValidJobId' does not exist on type 'Matchers<string>'. Did you mean 'toBe'?
+```
+
+Check that your tsconfig `include` covers `test/matchers.ts`. A preload does not add a file to the program.
+
+**You can only add.** Augmentation merges new members into existing interfaces. It can't change the type of a member
+that exists, and it can't edit a function signature, as [M4](/m4/augmentation/) noted.
+
+<Aside type="caution" title="Not a way to silence errors">
+If `tsc` says a property is missing on a library's type, the augmentation that adds it makes the error go away
+and does not make the property exist. Augment to describe something the runtime really adds, as `expect.extend` does here.
+</Aside>
+
+## Exercise
+
+Copy these files into the Relay project in one folder, such as `src/declarations/augmenting/`. Rename
+`main.starter.ts` to `main.ts`. The starter has a matcher that passes any string and no types. Fix the matcher and
+add the `declare module "bun:test"` block, then run `bun test` in that folder. The test runs `tsc` on `main.ts` and
+`usage.ts`, and `usage.ts` contains two calls that must be errors.
+
+<Code code={main} lang="ts" title="main.ts" />
+<Code code={usage} lang="ts" title="usage.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- `expect.extend` adds the matcher at runtime. Merging into `Matchers<T>` and `AsymmetricMatchers` in `declare module "bun:test"` adds it to the types.
+- The declaration describes the call (`toBeValidJobId()`), not the implementation's `received` parameter.
+- Extend `Bun.Env` with `declare module "bun"` to type environment keys in `process.env` and `Bun.env`.
+- The augmenting file needs an `import` or `export`, or it can replace a package's types.
+- The file must be in the program (`include` or an import), and `preload` loads it for the runtime.
+
+## Further reading
+
+- [TypeScript handbook: Declaration merging, module augmentation](https://www.typescriptlang.org/docs/handbook/declaration-merging.html#module-augmentation): how to extend another module's types.
+- [TypeScript handbook: Declaration merging, global augmentation](https://www.typescriptlang.org/docs/handbook/declaration-merging.html#global-augmentation): declare global from inside a module.
+
+<ModuleProgress module="declarations" title="D · Declarations & packaging" current="declarations/augmenting" />

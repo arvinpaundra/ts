@@ -1,0 +1,31 @@
+---
+title: "M6 · Functional programming"
+description: "Relay's processing pipeline rebuilt as a functional core with an imperative shell."
+sidebar:
+  label: Overview
+  order: 0
+---
+
+## Use case
+
+Relay's processing pipeline is rebuilt as a **functional core with an imperative shell**: decoding,
+validation, routing and retry planning become pure functions over immutable data that return
+values, never throw, and are tested without mocks. Only the thin shell around them touches the
+network, the queue and the clock. The capstone goes one step further and makes the side effects
+themselves values.
+
+## Lessons
+
+| # | Lesson |
+| - | ------ |
+| 1 | [Pure functions, referential transparency, and pushing side effects to the edges](/m6/pure-functions/) |
+| 2 | [Immutability: `readonly`, immutable updates, structural sharing](/m6/immutability/) |
+| 3 | [Algebraic data types formally: sums, products, recursive types, and counting their values](/m6/adts/) |
+| 4 | [Composition: `pipe` and `flow` in practice, point-free style and when not to use it](/m6/composition/) |
+| 5 | [`Option` and `Result` as values: `map`, `flatMap`, replacing `null` and `throw`](/m6/option-result/) |
+| 6 | [Do-notation with generators: `yield*` over `Result`](/m6/do-notation/) |
+| 7 | [Typeclass patterns: interfaces as dictionaries (`Eq`, `Ord`, `Semigroup`, `Monoid`) and the higher-kinded type encoding](/m6/typeclasses/) |
+| 8 | [Validation that collects every error, and why that differs from `flatMap`](/m6/validation/) |
+| 9 | [Recursion and folds: `reduce` and folding over a tree of routing rules](/m6/folds/) |
+| 10 | [Laziness: thunks, lazy iterables, deferring work until it is needed](/m6/laziness/) |
+| 11 | [Capstone: effects as values, a typed program runner (`gen`, `map`, `flatMap`, catch by tag, `provide`)](/m6/capstone/) |

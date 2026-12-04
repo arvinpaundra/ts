@@ -1,0 +1,221 @@
+---
+title: "A typed fetch client"
+description: "One client for Relay's API: typed endpoints, 4xx vs 5xx, JSON as unknown, timeouts, and errors as values."
+sidebar:
+  label: "1 · A typed fetch client"
+  order: 1
+---
+import { Aside } from "@astrojs/starlight/components"
+import Playground from "../../../components/Playground.astro"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/n-01-fetch-client/main.starter.ts?raw"
+import tests from "../../../exercises/n-01-fetch-client/main.test.ts?raw"
+
+Relay's dashboard calls Relay's own API from a dozen places, and each call repeats the same four
+mistakes. It reads the body of a 404 as if it were a `Job`. It has no timeout, so a stuck server
+freezes a screen. It builds `/jobs/${id}` by hand and forgets to encode the id. And a network error
+escapes as an exception that nobody catches.
+
+This lesson builds one client that gets all four right. It uses only web-standard APIs (`fetch`,
+`Request`, `Response`, `Headers`, `AbortSignal`), so the same code runs in Bun, Node and the browser.
+
+## The four types
+
+`fetch(input, init?)` takes a URL string or a `Request`, plus an optional `RequestInit`, and resolves
+to a `Response`:
+
+```ts
+const headers = new Headers({ "content-type": "application/json" })
+const init: RequestInit = { method: "POST", headers, body: JSON.stringify({ kind: "build" }) }
+
+const request = new Request("http://relay.test/jobs", init)
+const response: Response = await fetch(request)
+
+console.log(request.method, request.url)
+console.log(response.status, response.headers.get("content-type"))
+```
+
+- `Request` is what you send: method, URL, headers, body and an abort signal.
+- `Response` is what you get: `status`, `ok`, `headers` and a body you can read once.
+- `Headers` is case-insensitive. `headers.get("Content-Type")` and `get("content-type")` agree, and a
+  missing header is `null`, not `undefined`.
+
+## `fetch` only rejects when there is no response
+
+This is the most common `fetch` bug. A 404 and a 500 are *successful fetches*: the server answered.
+The promise rejects only when no response arrived at all (DNS failure, refused connection, abort):
+
+```ts
+declare const url: string
+
+const res = await fetch(url)
+if (res.ok) {
+  // status 200-299
+} else if (res.status >= 400 && res.status < 500) {
+  // the caller's fault: bad id, bad body. Retrying the same request will not help.
+} else {
+  // the server's fault (5xx). Retrying later may help.
+}
+```
+
+The split matters for Relay's retry logic from [M3](/m3/async/). A 404 for a missing job should never
+be retried. A 503 during a deploy should. A client that treats both as "failed" cannot tell them apart.
+
+## The body is `unknown`
+
+`res.json()` is typed `Promise<any>`. That `any` is a lie: the server can send anything. Annotate the
+result as `unknown` so the compiler stops trusting it:
+
+```ts
+declare const res: Response
+
+const body: unknown = await res.json()
+// @ts-expect-error: 'body' is of type 'unknown'
+body.status
+```
+
+`res.json()` can also reject, because the body may not be JSON at all (an HTML error page from a
+proxy is common). Catch that case too. What to do with an `unknown` body is the next lesson.
+Here the client only needs one rule: a parser for each endpoint turns `unknown` into the result type
+or says no.
+
+## Typed endpoints
+
+Relay's API is a closed list of routes. Describe it once as a table keyed by `"METHOD /path"`, with
+the body each route takes and the result it returns. The path params come from the key itself, with
+the type from [template literal types](/m4/template-literals/):
+
+```ts
+interface Job {
+  readonly id: string
+  readonly status: "queued" | "running" | "done" | "failed"
+}
+
+interface Api {
+  "GET /jobs/:id": { body: undefined; result: Job }
+  "POST /jobs": { body: { kind: string }; result: Job }
+}
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {}
+type Segments<P extends string> = P extends `${infer Head}/${infer Tail}` ? Head | Segments<Tail> : P
+type ParamName<S extends string> = S extends `:${infer Name}` ? Name : never
+type PathParams<P extends string> = Simplify<{ [K in ParamName<Segments<P>>]: string }>
+type PathOf<K extends string> = K extends `${string} ${infer P}` ? P : never
+
+type Opts<K extends keyof Api> = { readonly params: PathParams<PathOf<K>> }
+
+declare function request<K extends keyof Api>(key: K, opts: Opts<K>): Promise<Api[K]["result"]>
+
+await request("GET /jobs/:id", { params: { id: "j1" } })
+// @ts-expect-error: this path has an :id param, `jobId` is not it
+await request("GET /jobs/:id", { params: { jobId: "j1" } })
+// @ts-expect-error: no such endpoint
+await request("GET /job/:id", { params: { id: "j1" } })
+```
+
+Now a typo in a path or a param name is a compile error at the call site, and the result type
+follows from the key. The implementation fills each `:name` with `encodeURIComponent(value)`,
+because a job id with a `/` or a space in it would otherwise change the URL.
+
+<Aside type="note" title="Why a table and not a method per endpoint?">
+One method per endpoint (`getJob`, `createJob`, ...) works too, but every new endpoint copies the
+status handling. With a table, status handling, timeouts and error mapping exist once.
+</Aside>
+
+## Timeouts
+
+`fetch` waits as long as the server does. `AbortSignal.timeout(ms)` gives a signal that aborts after
+`ms` milliseconds, and `fetch` rejects when its signal aborts:
+
+```ts
+declare const url: string
+
+const signal = AbortSignal.timeout(5000)
+try {
+  await fetch(url, { signal })
+} catch (error) {
+  if (signal.aborted) {
+    // the timeout fired
+  } else {
+    // a network error
+  }
+}
+```
+
+To also let the caller cancel, combine signals with `AbortSignal.any([caller, AbortSignal.timeout(ms)])`.
+[M5](/m5/cancellation/) covers how a cancellation signal travels down a call chain.
+
+## Errors as values
+
+Every failure above is expected, so none should be an exception ([M2](/m2/errors/)). The client
+returns a `Result` ([M3](/m3/generics/)) whose error is a union that the caller can `switch` on:
+
+```ts
+type ClientError =
+  | { readonly _tag: "Network"; readonly message: string }
+  | { readonly _tag: "Timeout"; readonly ms: number }
+  | { readonly _tag: "Client"; readonly status: number; readonly body: unknown }
+  | { readonly _tag: "Server"; readonly status: number }
+  | { readonly _tag: "BadBody"; readonly status: number }
+
+function shouldRetry(error: ClientError): boolean {
+  switch (error._tag) {
+    case "Network":
+    case "Timeout":
+    case "Server":
+      return true
+    case "Client":
+    case "BadBody":
+      return false
+  }
+}
+```
+
+`Client` keeps the response body, because a 400 usually explains itself (`{ "error": "invalid_body" }`).
+`BadBody` means the server said 2xx but the body is not what the table promises. That is a bug in
+one of the two programs, and retrying will not fix it.
+
+## A port for tests
+
+The client does not call the global `fetch`. It takes a function, `(request: Request) => Promise<Response>`,
+the same idea as the ports in [M5](/m5/dependencies/). A test passes a fake that records the request and
+returns `new Response(...)`:
+
+```ts
+type FetchFn = (request: Request) => Promise<Response>
+
+const seen: Request[] = []
+const fake: FetchFn = async (request) => {
+  seen.push(request)
+  return new Response(JSON.stringify({ id: "j1", status: "queued" }), { status: 200 })
+}
+
+await fake(new Request("http://relay.test/jobs/j1"))
+console.log(seen[0]?.url)
+```
+
+`Request` and `Response` are constructors that work everywhere, so the test needs no server and no
+network. Production passes `fetch` itself, which already has this shape.
+
+## Exercise
+
+`createClient(fetchFn, baseUrl)` returns `{ request }`. The starter ignores the status, the params,
+the body and the timeout, and lets errors escape. Make it follow the rules in the header.
+
+<Playground id="n-01-fetch-client" title="Exercise · a typed fetch client" file="src/client.ts" code={starter} tests={tests} />
+
+## Recap
+
+- `fetch` rejects only when no response arrives. Check `res.ok` and the status yourself, and treat 4xx
+  (do not retry) differently from 5xx (retry later).
+- `res.json()` is `any` in the types. Annotate it `unknown` and parse it.
+- A table of `"METHOD /path"` keys types the params, the body and the result in one place.
+- `AbortSignal.timeout(ms)` is the timeout. Inject `fetchFn` so tests use `new Response(...)`.
+- Return a `Result` with a tagged error union, so the caller handles each failure by name.
+
+## Further reading
+
+- [AbortSignal.timeout() (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal/timeout_static): how a timeout signal aborts a request.
+- [Using the Fetch API (MDN)](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API/Using_Fetch): requests, responses, bodies and errors.
+
+<ModuleProgress module="networking" title="N · Networking" current="networking/fetch-client" />

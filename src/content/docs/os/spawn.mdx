@@ -1,0 +1,152 @@
+---
+title: "Bun.spawn, stdio and exit codes"
+description: "Run other programs from tsbox safely: argv arrays, piped stdio, exit codes, signals and a timeout, returned as a typed result."
+sidebar:
+  label: "1 · Bun.spawn, stdio and exit codes"
+  order: 1
+---
+import { Aside, Code } from "@astrojs/starlight/components"
+import ModuleProgress from "../../../components/ModuleProgress.astro"
+import starter from "../../../exercises/os-01-spawn/main.starter.ts?raw"
+import tests from "../../../exercises/os-01-spawn/main.test.ts?raw"
+
+Relay's deliver step called `tar` through one shell string: `` `tar -xf ${archive} -C ${dir}` ``. It worked until a
+source was registered under the name `x; rm -rf ~`. The shell parsed the string, found a second command, and ran it.
+A container CLI like tsbox is a program that starts other programs all day, so this lesson is about doing that without
+a shell in the middle, and without losing the exit code, the output or the child.
+
+tsbox is a small container CLI in the style of podman: no daemon, no root. Every lesson in this module follows
+[functional core, imperative shell](/m6/pure-functions/): pure functions compute argv, plans and messages, and a thin
+shell calls `Bun.spawn`. That is also why the tests run on macOS even though containers need Linux.
+
+## `Bun.spawn` and `Bun.spawnSync`
+
+`Bun.spawn` starts a program and returns at once with a handle. `Bun.spawnSync` blocks until the program ends and
+returns everything in one object:
+
+```ts
+const child = Bun.spawn(["echo", "hello"], { stdout: "pipe" })
+const text = await new Response(child.stdout).text()
+const code = await child.exited // a Promise<number>
+console.log(text, code) // "hello\n" 0
+
+const done = Bun.spawnSync(["echo", "hello"])
+console.log(done.exitCode, done.success, done.stdout.toString())
+```
+
+Use `spawnSync` in a start-up script that has nothing else to do. Use `spawn` in a server: `spawnSync` freezes the
+event loop ([lesson 1 of concurrency](/concurrency/event-loop/)), so every other request waits for the child.
+
+## Arguments are an array, not a string
+
+The first argument is the argv: the program, then one array element per argument. No shell reads it, so spaces, quotes,
+`;` and `$` are just characters:
+
+```ts
+declare const source: string // "x; rm -rf ~"
+
+// Wrong: `sh -c` parses the string, so the `;` starts a second command.
+Bun.spawn(["sh", "-c", `echo registered ${source}`])
+
+// Right: `echo` receives one argument, whatever it contains.
+Bun.spawn(["echo", "registered", source])
+```
+
+If you really need a shell feature such as a pipe, write the script as a constant and pass the data as positional
+arguments (`sh -c 'wc -l < "$1"' sh "$file"`). Lesson 4 uses exactly that. A rule that holds everywhere: data never
+becomes part of code.
+
+<Aside type="caution" title="A missing program throws">
+`Bun.spawn(["no-such-program"])` throws `ENOENT` synchronously, before any handle exists. A program that exits non-zero
+does not throw. Treat the two differently: one is "could not start", the other is a result.
+</Aside>
+
+## stdio
+
+Each of `stdin`, `stdout` and `stderr` is configured separately:
+
+- `"pipe"`: tsbox reads or writes it through the handle. `stdout` and `stderr` become a `ReadableStream`, `stdin` a sink.
+- `"inherit"`: the child shares tsbox's own terminal. Use it for `tsbox run -it`, where a human types.
+- `"ignore"`: discard it. Use it for output nobody reads, so a pipe cannot fill up.
+
+```ts
+const child = Bun.spawn(["cat"], { stdin: "pipe", stdout: "pipe" })
+child.stdin.write("payload")
+void child.stdin.end() // without this, `cat` waits for more input forever
+console.log(await new Response(child.stdout).text())
+```
+
+A child that waits for end-of-input is the most common hang. Closing `stdin` is how you say "that is all".
+
+## Exit codes and signals
+
+`child.exited` resolves to a number. A normal exit gives the program's own code: 0 is success, anything else is up to
+the program. A child killed by a signal also gives a number, `128 + signal number`, as a shell reports it. The handle
+tells the two apart:
+
+```ts
+const child = Bun.spawn(["sleep", "10"])
+child.kill("SIGTERM") // ask politely; "SIGKILL" cannot be ignored
+const code = await child.exited
+console.log(code, child.signalCode) // 143 "SIGTERM"
+```
+
+The values in that comment are what Bun 1.3.10 printed in our test on macOS; the Bun docs do not specify them.
+
+So a result type should not squeeze everything into one `code: number`. A child that called `exit(143)` and a child that
+was terminated look the same there. Model it as a discriminated union ([errors as values](/m2/errors/)): `Exited` with
+a code, `Signaled` with a signal name. Lesson 2 goes into signals.
+
+## Read both pipes while you wait
+
+A pipe holds about 64 KiB. When it is full the child blocks on its next write, until someone reads. If tsbox waits for
+`exited` first, or reads stdout to the end and only then stderr, a chatty child and a chatty tsbox wait for each other:
+
+```ts
+const child = Bun.spawn(["sh", "-c", "yes | head -c 300000 >&2"], { stdout: "pipe", stderr: "pipe" })
+
+// Wrong: stdout never ends until the child exits, and the child cannot exit until stderr is drained.
+// const out = await new Response(child.stdout).text()
+// const err = await new Response(child.stderr).text()
+
+// Right: drain both at once.
+const [out, err] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+console.log(out.length, err.length)
+```
+
+## A timeout that really kills
+
+Bun has a `timeout` option, but tsbox wants to know the child timed out and to keep its partial output, so it keeps
+its own timer: start it next to the spawn, call `child.kill("SIGKILL")` when it fires, and clear it when the child
+ends first. One trap shows in the tests. `sh -c 'echo started; sleep 10'` runs `sleep` as a *grandchild*. Killing `sh`
+does not kill `sleep`, and `sleep` still holds the stdout pipe open, so the read never ends. In the test the script
+ends with `exec sleep 10`, which replaces the shell with `sleep`. Killing a whole tree needs process groups, which
+come back with the container monitor in lesson 6.
+
+## Exercise
+
+Local, because it spawns real programs. Copy `main.starter.ts` into the Relay project from [tooling](/m1/tooling/) as
+`main.ts`, and the test file next to it. The tests use `echo`, `cat`, `sh`, `sleep` and `bun -e`, which exist on
+macOS and Linux. Run `bun test`.
+
+`run(cmd, options)` returns a union: `Exited`, `Signaled`, `TimedOut`, `SpawnFailed`. The starter builds a shell
+string, ignores stderr and the timeout, and cannot tell a signal from an exit. The tests check argument passing with
+hostile input, stdin, `env` and `cwd`, a child killed by `SIGKILL`, a timeout that keeps partial output, and output
+bigger than a pipe.
+
+<Code code={starter} lang="ts" title="main.ts" />
+<Code code={tests} lang="ts" title="main.test.ts" />
+
+## Recap
+
+- Pass an argv array. Never build a shell string from data.
+- `spawn` for servers, `spawnSync` for scripts. A missing program throws; a failing program returns a code.
+- Close `stdin` when you are done, and drain stdout and stderr together.
+- `exited` is `128 + n` after a signal. `signalCode` says which signal. Model `Exited` and `Signaled` separately.
+- A timeout is your own timer plus `kill`. Killing a shell does not kill its children.
+
+## Further reading
+
+- [Spawn (Bun)](https://bun.com/docs/runtime/child-process): Bun.spawn options, exited and signalCode.
+
+<ModuleProgress module="os" title="OS · tsbox" current="os/spawn" />
